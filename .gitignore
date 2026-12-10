@@ -1,0 +1,32 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Secrets / local config
+.env
+
+# Local SEC payload cache (re-fetchable; never commit)
+data/cache/*
+!data/cache/.gitkeep
+
+# User-dropped transcripts may be licensed content: keep them local
+data/transcripts/*
+!data/transcripts/.gitkeep
+!data/transcripts/README.md
+
+# Generated reports (bundle.json + memo.md); keep the folder only
+reports/*
+!reports/.gitkeep
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
