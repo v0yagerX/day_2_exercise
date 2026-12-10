@@ -142,8 +142,9 @@ report (`sequential_spans_annual_report`).
   The 8-K is the Item 2.02 release filed between the period end and the filing date + 10 days.
 - **Statements:** standardized XBRL statements from SEC company facts, reconciled with the
   facts reported in the filing itself. The current column is verified against the filing's own
-  values; mislabelled tables are rebuilt; line items missing from the standardized statements
-  are back-filled from company facts for exactly the affected periods
+  values; mislabelled tables, and tables missing the prior-period column the filing itself
+  reports (e.g. a first 10-K after 40-F reporting), are rebuilt; line items missing from the
+  standardized statements are back-filled from company facts for exactly the affected periods
   (`concept_filled_from_facts`); per-share and share-count rows are restated onto the latest
   basis (`per_share_restated`). When the filing's fiscal period cannot be verified, its label
   is left empty: the memo header reads "Fiscal period: unverified (...)" and the metrics use the

@@ -1986,6 +1986,128 @@ def test_per_share_values_restated_onto_split_adjusted_basis_orly_like():
     assert eps.yoy_delta == pytest.approx((2.97 / 2.71 - 1) * 100, abs=1e-3)
 
 
+# -- A first 10-K after 40-F reporting (UROY-like, fiscal years ending April 30) -----------
+#
+# The 10-K reports FY 2026 and its FY 2025 / FY 2024 comparatives (SEC company facts carry
+# them, filed with that 10-K), but edgartools' annual frames only hold the FY 2026 column.
+
+UROY_FIRST_10K = ("0001193125-26-321135", date(2026, 7, 28))
+UROY_YEARS = {
+    # fy: (start, end, revenue, net income, diluted EPS, diluted shares)
+    2026: (date(2025, 5, 1), date(2026, 4, 30), 186.807e6, 40.249e6, 0.29, 139_416_613),
+    2025: (date(2024, 5, 1), date(2025, 4, 30), 11.213e6, -4.509e6, -0.04, 126_795_491),
+    2024: (date(2023, 5, 1), date(2024, 4, 30), 42.729e6, 13.705e6, 0.12, 115_155_252),
+}
+UROY_CASH = {date(2026, 4, 30): 241.889e6, date(2025, 4, 30): 9.374e6, date(2024, 4, 30): 6.9e6}
+
+
+def uroy_pool(*, with_comparatives: bool = True) -> fetcher.FactPool:
+    accession, filed = UROY_FIRST_10K
+    records = []
+    for fy, (start, end, revenue, net_income, eps, shares) in UROY_YEARS.items():
+        if fy != 2026 and not with_comparatives:
+            continue
+        for concept, value in (
+            ("RevenueFromContractWithCustomerExcludingAssessedTax", revenue),
+            ("NetIncomeLoss", net_income),
+            ("EarningsPerShareDiluted", eps),
+            ("WeightedAverageNumberOfDilutedSharesOutstanding", shares),
+        ):
+            records.append(record(concept, value, end, start, filed=filed, accession=accession))
+    for end, cash in UROY_CASH.items():
+        if end.year == 2026 or with_comparatives:
+            records.append(
+                record(
+                    "CashAndCashEquivalentsAtCarryingValue",
+                    cash,
+                    end,
+                    filed=filed,
+                    accession=accession,
+                )
+            )
+    return fetcher.FactPool(records)
+
+
+def uroy_statements() -> fetcher.FinancialStatements:
+    *_, revenue, net_income, eps, shares = UROY_YEARS[2026]
+    income_annual = _table(
+        "income",
+        "annual",
+        ["FY 2026"],
+        {
+            "RevenueFromContractWithCustomerExcludingAssessedTax": [revenue],
+            "NetIncomeLoss": [net_income],
+            "EarningsPerShareDiluted": [eps],
+            "WeightedAverageNumberOfDilutedSharesOutstanding": [shares],
+        },
+    )
+    balance_annual = _table(
+        "balance_sheet",
+        "annual",
+        ["FY 2026"],
+        {"CashAndCashEquivalentsAtCarryingValue": [UROY_CASH[date(2026, 4, 30)]]},
+    )
+    return fetcher.FinancialStatements(
+        income_annual=income_annual, balance_sheet_annual=balance_annual
+    )
+
+
+def _reconcile_uroy(pool: fetcher.FactPool) -> fetcher.StatementResolution:
+    accession, filed = UROY_FIRST_10K
+    return fetcher.reconcile_statements(
+        uroy_statements(),
+        form="10-K",
+        period_of_report=date(2026, 4, 30),
+        dei_label="FY 2026",
+        date_label="FY 2026",
+        pool=pool,
+        accession=accession,
+        as_of=filed,
+    )
+
+
+def test_missing_prior_year_column_is_rebuilt_from_the_filings_facts_uroy_like():
+    resolution = _reconcile_uroy(uroy_pool())
+    assert (resolution.label, resolution.label_status) == ("FY 2026", "verified")
+    income = resolution.statements.income_annual
+    assert income.periods == ["FY 2026", "FY 2025", "FY 2024"]
+    rows = {row.concept: row.values for row in income.rows}
+    assert rows["RevenueFromContractWithCustomerExcludingAssessedTax"]["FY 2025"] == 11.213e6
+    assert rows["NetIncomeLoss"]["FY 2025"] == -4.509e6
+    balance = resolution.statements.balance_sheet_annual
+    assert balance.periods[:2] == ["FY 2026", "FY 2025"]
+    (rebuilt,) = [w for w in resolution.warnings if w.code == "statements_rebuilt_from_facts"]
+    assert rebuilt.severity == "info"
+    assert "income annual (no FY 2025 column)" in rebuilt.message
+    assert "balance sheet annual (no FY 2025 column)" in rebuilt.message
+    assert resolution.period_ends["FY 2025"] == date(2025, 4, 30)
+    assert_plain_english(resolution.warnings)
+
+    summary = summarize_statements(
+        resolution.statements, period_basis="annual", current_period="FY 2026"
+    )
+    revenue = metric(summary, "revenue")
+    assert (revenue.current, revenue.prior_yoy) == (186.807e6, 11.213e6)
+    assert metric(summary, "diluted_shares").yoy_delta == pytest.approx(
+        (139_416_613 / 126_795_491 - 1) * 100, abs=1e-3
+    )
+    assert "period_not_found" not in {w.code for w in summary.warnings}
+
+
+def test_missing_prior_year_column_without_facts_keeps_the_frame():
+    resolution = _reconcile_uroy(uroy_pool(with_comparatives=False))
+    assert resolution.label == "FY 2026"
+    assert resolution.statements.income_annual.periods == ["FY 2026"]
+    assert "statements_rebuilt_from_facts" not in {w.code for w in resolution.warnings}
+
+
+def test_comparison_labels():
+    assert fetcher.comparison_labels("FY 2026") == ["FY 2025"]
+    assert fetcher.comparison_labels("Q1 2027") == ["Q4 2026", "Q1 2026"]
+    assert fetcher.comparison_labels("Q3 2026") == ["Q2 2026", "Q3 2025"]
+    assert fetcher.comparison_labels("not a label") == []
+
+
 def test_restatement_filed_after_the_analyzed_filing_is_ignored():
     # A value equal to what was on file when the analyzed 10-K was filed is kept as is.
     income_annual = _table(

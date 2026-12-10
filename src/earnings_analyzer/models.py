@@ -396,7 +396,8 @@ class StatementTable(_Model):
 
 
 class FinancialStatements(_Model):
-    """Multi-period standardized statements (8 discrete quarters + 3 fiscal years)."""
+    """Multi-period standardized statements: at least 8 discrete quarters + 3 fiscal years
+    (more when the analyzed filing is not the newest, so tables can end at its period)."""
 
     income_quarterly: StatementTable | None = None
     balance_sheet_quarterly: StatementTable | None = None
@@ -518,10 +519,18 @@ class FinancialSummary(_Model):
     balance_sheet: list[MetricValue] = Field(default_factory=list)
     quality_flags: list[QualityFlag] = Field(default_factory=list)
     raw_period_table: PeriodTable = Field(
-        default_factory=PeriodTable, description="Key line items across the 8 discrete quarters."
+        default_factory=PeriodTable,
+        description=(
+            "Key line items for up to 8 discrete quarters ending at the analyzed period, "
+            "newest first."
+        ),
     )
     annual_period_table: PeriodTable | None = Field(
-        default=None, description="Key line items across the 3 fiscal years."
+        default=None,
+        description=(
+            "Key line items for up to 3 fiscal years ending at or before the analyzed period, "
+            "newest first."
+        ),
     )
     warnings: list[AnalysisWarning] = Field(default_factory=list)
 

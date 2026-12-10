@@ -1036,7 +1036,7 @@ _PERIOD_END_TOLERANCE_DAYS = 14
 _VALUE_REL_TOL = 0.005
 #: Bump when the reconciliation changes: cached snapshots of an older version get their
 #: statements re-fetched on the next run (their narrative sections stay cached).
-STATEMENTS_VERSION = 2
+STATEMENTS_VERSION = 3
 #: Bounds for the extra periods requested when the analyzed filing is not the newest.
 MAX_STATEMENT_QUARTERS = 16
 MAX_STATEMENT_YEARS = 6
@@ -1482,6 +1482,30 @@ def stale_columns(table: StatementTable, calendar: FiscalCalendar, pool: FactPoo
     return stale
 
 
+def comparison_labels(anchor_label: str) -> list[str]:
+    """The columns the analyzed period is compared with: the prior fiscal year for an annual
+    label; the previous quarter and the same quarter a year earlier for a quarterly one."""
+    index = _grid_index(anchor_label)
+    if index is None:
+        return []
+    if anchor_label.startswith("FY "):
+        return [f"FY {index // 4 - 1}"]
+    return [_quarter_label(index - 1), _quarter_label(index - 4)]
+
+
+def missing_comparison_columns(
+    table: StatementTable, calendar: FiscalCalendar, anchor_label: str
+) -> list[str]:
+    """Comparison columns (:func:`comparison_labels`) the frame lacks although the facts
+    know that period - e.g. the prior year of a company's first 10-K after it switched from
+    40-F/20-F reporting, which edgartools leaves out of the annual frame."""
+    return [
+        label
+        for label in comparison_labels(anchor_label)
+        if label not in table.periods and calendar.period(label) is not None
+    ]
+
+
 def _fits(kind: str, pool: FactPool, concept: str) -> bool:
     """Balance sheets hold instants, income statements durations, cash flows both."""
     if kind == "cash_flow":
@@ -1853,6 +1877,7 @@ def reconcile_statements(
         frame: StatementTable | None = getattr(statements, attr)
         name = _statement_name(kind, frequency)
         reason: str | None = None
+        needed: list[str] = []  # comparison columns the rebuilt table must add
         if rebuild_all:
             reason = "all"
         elif frame is None:
@@ -1863,6 +1888,16 @@ def reconcile_statements(
             stale = stale_columns(frame, calendar, pool)
             if stale:
                 reason = f"its {', '.join(stale)} column(s) hold other periods' values"
+            elif frequency == analyzed:
+                needed = [
+                    label
+                    for label in missing_comparison_columns(frame, calendar, anchor_label)
+                    # quarterly balance sheets have no Q4 column by design: metrics read the
+                    # fiscal-year-end balance from the annual balance sheet instead
+                    if not (kind == "balance_sheet" and label.startswith("Q4 "))
+                ]
+                if needed:
+                    reason = f"no {', '.join(needed)} column"
         if reason is not None:
             sources = [getattr(statements, a) for a, _m, k, _f in _STATEMENT_SPECS if k == kind]
             table = rebuild_table(
@@ -1874,12 +1909,18 @@ def reconcile_statements(
                 count=quarters if frequency == "quarterly" else years,
                 as_of=as_of,
             )
-            if table is not None and (frequency != analyzed or anchor_label in table.periods):
+            usable = table is not None and (frequency != analyzed or anchor_label in table.periods)
+            if usable and needed:
+                # Only worth it when the facts really hold a missing comparison period.
+                assert table is not None
+                usable = any(label in table.periods for label in needed)
+            if usable:
                 tables[attr] = table
                 rebuilt.append(name if reason == "all" else f"{name} ({reason})")
-            else:
+                continue
+            if not needed:
                 tables[attr] = frame
-            continue
+                continue
         assert frame is not None
         frame, filled = backfill_table(frame, calendar, pool, as_of=as_of)
         if filled:
