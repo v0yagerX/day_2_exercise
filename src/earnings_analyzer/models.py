@@ -217,6 +217,23 @@ def year_ago_label(label: str) -> str | None:
     return f"{m.group(1)} {int(m.group(2)) - 1}"
 
 
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+
+def fs_safe_component(name: str) -> str:
+    """Filesystem-safe path component for a ticker on every OS.
+
+    Prefixes ``_`` when the part before the first ``.`` is a Windows reserved device name
+    (``CON`` -> ``_CON``, ``CON.A`` -> ``_CON.A``); other names are returned unchanged.
+    """
+    stem = name.split(".", 1)[0].upper()
+    return f"_{name}" if stem in _WINDOWS_RESERVED_NAMES else name
+
+
 # ---------------------------------------------------------------------------
 # Float coercion (NaN/inf/pd.NA -> None)
 # ---------------------------------------------------------------------------

@@ -104,6 +104,10 @@ class FetchError(RuntimeError):
     """A fatal, user-actionable fetch problem (unknown ticker, no 10-Q/10-K on file, ...)."""
 
 
+class InputError(FetchError):
+    """Invalid user input (malformed ticker, unusable transcript file, ...): CLI exit code 2."""
+
+
 # ---------------------------------------------------------------------------
 # Identity
 # ---------------------------------------------------------------------------

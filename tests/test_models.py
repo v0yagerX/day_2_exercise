@@ -131,3 +131,14 @@ def test_catalog_and_markers_are_consistent():
     )
     assert QUALITATIVE_CLOSE_MARKER == "<!-- /CLAUDE_QUALITATIVE_SECTION -->"
     assert datetime.now(UTC).tzinfo is not None
+
+
+def test_fs_safe_component_prefixes_windows_reserved_names():
+    from earnings_analyzer.models import fs_safe_component
+
+    assert fs_safe_component("CON") == "_CON"
+    assert fs_safe_component("con.a") == "_con.a"
+    assert fs_safe_component("LPT1") == "_LPT1"
+    assert fs_safe_component("AMD") == "AMD"
+    assert fs_safe_component("BRK-B") == "BRK-B"
+    assert fs_safe_component("CONE") == "CONE"
