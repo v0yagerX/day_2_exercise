@@ -1737,6 +1737,40 @@ KO_YTD_NEW = (
     "receivable factoring program."
 )
 
+# KO 10-Q MD&A, North America segment (Q2 2026 10-Q vs Q3 2026 10-Q): the quarter paragraph
+# of the old filing is textually closer to the new year-to-date one (0.729 vs 0.676).
+KO_NA_QTD_OLD = (
+    "Operating income for North America for the three months ended July 3, 2026 and June 27, "
+    "2025 was $1,695 million and $1,621 million, respectively. The increase in operating income "
+    "was primarily driven by an increase in concentrate sales volume of 3%, favorable "
+    "price/mix, lower operating expenses and a favorable foreign currency exchange rate impact "
+    "of 1%, partially offset by higher commodity costs, higher other operating charges and "
+    "increased marketing spending."
+)
+KO_NA_YTD_OLD = (
+    "Operating income for North America for the six months ended July 3, 2026 and June 27, "
+    "2025 was $3,301 million and $2,962 million, respectively. The increase in operating income "
+    "was primarily driven by an increase in concentrate sales volume of 7%, favorable "
+    "price/mix, lower operating expenses and a favorable foreign currency exchange rate impact "
+    "of 1%, partially offset by higher commodity costs, higher other operating charges and "
+    "increased marketing spending partly due to timing."
+)
+KO_NA_QTD_NEW = (
+    "Operating income for North America for the three months ended October 2, 2026 and "
+    "September 26, 2025 was $1,766 million and $1,681 million, respectively. The increase in "
+    "operating income was primarily driven by an increase in concentrate sales volume of 2%, "
+    "favorable price/mix and decreased marketing spending partly due to timing, partially "
+    "offset by higher commodity costs, higher operating expenses and higher other operating "
+    "charges."
+)
+KO_NA_YTD_NEW = (
+    "Operating income for North America for the nine months ended October 2, 2026 and "
+    "September 26, 2025 was $5,067 million and $4,643 million, respectively. The increase in "
+    "operating income was primarily driven by an increase in concentrate sales volume of 5%, "
+    "favorable price/mix and lower operating expenses, partially offset by higher commodity "
+    "costs, increased marketing spending and higher other operating charges."
+)
+
 
 class TestPairing:
     """DIF-5 (crossed pairs), DIF-6 (unchanged fragment hosts), DIF-7 (scattered splits)."""
@@ -1758,6 +1792,34 @@ class TestPairing:
         diffs = diff_section(SECTION_MDNA, old, new)
         pairs = {(d.old_index, d.new_index) for d in diffs if d.change_type == "modified"}
         assert pairs == {(0, 0), (1, 1)}
+
+    def test_quarter_paragraph_is_not_paired_with_a_closer_year_to_date_one(self) -> None:
+        # Unpenalized, greedy + 2-opt pairs old three-month with new nine-month (crossed sum
+        # 1.4017 > 1.3973): the quoted figures ($1,695M -> $5,067M) would not be comparable.
+        old = _section(KO_NA_QTD_OLD, KO_NA_YTD_OLD)
+        new = _section(KO_NA_QTD_NEW, KO_NA_YTD_NEW)
+        diffs = diff_section(SECTION_MDNA, old, new)
+        pairs = {(d.old_index, d.new_index) for d in diffs if d.change_type == "modified"}
+        assert pairs == {(0, 0), (1, 1)}
+        assert all(d.change_type == "modified" for d in diffs)
+        # Only the pairing order is penalized: the reported similarity is the plain one.
+        by_old = {d.old_index: d.similarity_score for d in diffs}
+        assert by_old[0] == pytest.approx(0.6764, abs=1e-4)
+
+    def test_quarter_paragraph_still_pairs_with_year_to_date_without_a_better_partner(
+        self,
+    ) -> None:
+        diffs = diff_section(SECTION_MDNA, _section(KO_NA_QTD_OLD), _section(KO_NA_YTD_NEW))
+        assert [(d.change_type, d.old_index, d.new_index) for d in diffs] == [("modified", 0, 0)]
+
+    def test_period_class(self) -> None:
+        assert de._period_class(KO_NA_QTD_OLD) == "qtd"
+        assert de._period_class(KO_NA_YTD_NEW) == "ytd"
+        assert de._period_class("For the 6 months ended June 30, 2026, sales rose.") == "ytd"
+        both = "During both the three and nine months ended September 26, 2025, volume was even."
+        assert de._period_class(both) is None
+        assert de._period_class("We expect to close the deal within three months.") is None
+        assert de._period_class("Net sales rose 5%.") is None
 
     def test_quarter_and_year_to_date_periods_are_masked_apart(self) -> None:
         three = de._comparison_key("During the three months ended July 3, 2026, income rose.")

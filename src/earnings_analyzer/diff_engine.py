@@ -1319,6 +1319,17 @@ _MONTHS = (
 _FULL_DATE_RE = re.compile(rf"\b{_MONTHS}\.?\s+\d{{1,2}},?\s+\d{{4}}\b", re.IGNORECASE)
 _QTD_LENGTH_RE = re.compile(r"\b(?:three|3)[\s-]+months?\b", re.I)
 _YTD_LENGTH_RE = re.compile(r"\b(?:six|nine|twelve|6|9|12)[\s-]+months?\b", re.I)
+_PERIOD_LENGTH_RE = re.compile(
+    r"\b(?:(three|six|nine|twelve|3|6|9|12)\s+and\s+)?(three|six|nine|twelve|3|6|9|12)"
+    r"[\s-]+months?\s+(?:ended|ending)\b",
+    re.I,
+)
+#: Pairing-order penalty when one paragraph leads with a quarter ("three months ended") and
+#: the other with a year-to-date period ("six / nine months ended"): KO repeats the same
+#: segment sentence for both, and the one-token ``<qtd>``/``<ytd>`` mask alone can lose to
+#: coincidental wording overlap. Only the greedy order and the 2-opt swaps use it; reported
+#: similarities are unchanged and such a pair is still made when no better partner exists.
+_PERIOD_MISMATCH_FACTOR = 0.75
 
 #: Fuzzy matching evaluates, per paragraph, only the best candidates by Jaccard index.
 _TOP_K_CANDIDATES = 8
@@ -1340,6 +1351,20 @@ def _comparison_key(paragraph: str) -> str:
     return " ".join(key.casefold().split())
 
 
+def _period_class(text: str) -> str | None:
+    """``"qtd"`` / ``"ytd"`` from the first "N months ended" phrase in ``text``; ``None`` when
+    there is none or it names both ("the three and nine months ended")."""
+    match = _PERIOD_LENGTH_RE.search(text)
+    if match is None:
+        return None
+    classes = {
+        "qtd" if length.lower() in ("three", "3") else "ytd"
+        for length in match.groups()
+        if length is not None
+    }
+    return classes.pop() if len(classes) == 1 else None
+
+
 @dataclass(frozen=True)
 class _Para:
     index: int
@@ -1347,6 +1372,7 @@ class _Para:
     key: str
     tokens: tuple[str, ...]
     content: frozenset[str]
+    period: str | None = None
 
     @property
     def words(self) -> int:
@@ -1358,7 +1384,7 @@ def _make_paras(paragraphs: Sequence[str]) -> list[_Para]:
     for i, text in enumerate(paragraphs):
         key = _comparison_key(text)
         tokens = _tokens(key)
-        out.append(_Para(i, text, key, tokens, _content_set(tokens)))
+        out.append(_Para(i, text, key, tokens, _content_set(tokens), _period_class(text)))
     return out
 
 
@@ -1499,17 +1525,25 @@ def _match_fuzzy(
         if sim < MODIFIED_MIN_SIMILARITY:
             continue
         drift = abs(oi / n_old - ni / n_new)
-        scored_pairs.append((sim, drift, ni, oi))
+        scored_pairs.append((_pairing_score(po, pn, sim), drift, ni, oi, sim))
 
     scored_pairs.sort(key=lambda t: (-t[0], t[1], t[2], t[3]))
     result: list[tuple[int, int, float]] = []
-    for sim, _drift, ni, oi in scored_pairs:
+    for _score, _drift, ni, oi, sim in scored_pairs:
         if oi in matched_old or ni in matched_new:
             continue
         matched_old.add(oi)
         matched_new.add(ni)
         result.append((oi, ni, sim))
     return _improve_by_swaps(result, old_by_idx, new_by_idx)
+
+
+def _pairing_score(po: _Para, pn: _Para, sim: float) -> float:
+    """``sim`` as used to order candidate pairs: penalized when one paragraph is about a
+    quarter and the other about a year-to-date period (``_PERIOD_MISMATCH_FACTOR``)."""
+    if po.period is not None and pn.period is not None and po.period != pn.period:
+        return sim * _PERIOD_MISMATCH_FACTOR
+    return sim
 
 
 _SWAP_WINDOW = 4
@@ -1527,7 +1561,8 @@ def _improve_by_swaps(
     sales decreased" and vice versa) when the crossed similarity happens to be the single
     highest. For each accepted pair and the next ``_SWAP_WINDOW`` pairs (sorted by old
     index), the partners are swapped when both swapped pairs stay >= ``MODIFIED_MIN_SIMILARITY``
-    and the summed similarity strictly increases; repeated until stable (deterministic, at
+    and the summed pairing score (similarity with the quarter vs year-to-date penalty of
+    :func:`_pairing_score`) strictly increases; repeated until stable (deterministic, at
     most ``_SWAP_MAX_ROUNDS`` rounds). Moved paragraphs stay supported: nothing forces a
     monotonic alignment.
     """
@@ -1543,6 +1578,9 @@ def _improve_by_swaps(
             cache[key] = _clamp01(_combine(_jaccard(po.content, pn.content), ratio))
         return cache[key]
 
+    def score(oi: int, ni: int, s: float) -> float:
+        return _pairing_score(old_by_idx[oi], new_by_idx[ni], s)
+
     ordered = sorted(pairs)
     for _ in range(_SWAP_MAX_ROUNDS):
         changed = False
@@ -1552,7 +1590,11 @@ def _improve_by_swaps(
                 if (n1 < n2) == (o1 < o2):
                     continue  # not crossed: keep the greedy choice
                 a, b = sim(o1, n2), sim(o2, n1)
-                if min(a, b) >= MODIFIED_MIN_SIMILARITY and a + b > s1 + s2 + 1e-9:
+                if (
+                    min(a, b) >= MODIFIED_MIN_SIMILARITY
+                    and score(o1, n2, a) + score(o2, n1, b)
+                    > score(o1, n1, s1) + score(o2, n2, s2) + 1e-9
+                ):
                     ordered[i], ordered[j] = (o1, n2, a), (o2, n1, b)
                     changed = True
         if not changed:

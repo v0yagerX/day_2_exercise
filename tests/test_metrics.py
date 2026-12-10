@@ -2114,6 +2114,34 @@ class TestStockSplitDetection:
         assert flag(summary, "share_dilution").status == "insufficient_data"
         assert warnings_with(summary, "possible_stock_split", "(6.12x)")
 
+    def test_large_issuance_with_eps_sign_change_is_not_a_split(self) -> None:
+        # Uranium Royalty 10-Q (quarter ended 2026-10-31): the filing itself reports
+        # 381,068,996 diluted shares vs 135,079,440 a year earlier (2.82x, no restatement)
+        # and EPS -$0.01 vs $0.02. 2.82x is 6% away from 3: a real issuance, not a split.
+        income = build_frame(
+            [
+                ("NetIncomeLoss", "Net income", [-3.306, 16.247, 2.202], M),
+                ("EarningsPerShareDiluted", "Diluted EPS", [-0.01, 0.10, 0.02], 1.0),
+                (
+                    "WeightedAverageNumberOfDilutedSharesOutstanding",
+                    "Diluted shares",
+                    [381.068996, 157.280511, 135.079440],
+                    M,
+                ),
+            ],
+            ["Q2 2027", "Q1 2027", "Q2 2026"],
+        )
+        summary = compute_financial_summary(income, None, None)
+        assert "possible_stock_split" not in warning_codes(summary)
+        shares = metric(summary, "diluted_shares")
+        assert shares.yoy_delta == r4((381.068996 - 135.079440) / 135.079440 * 100)
+        assert shares.qoq_delta == r4((381.068996 - 157.280511) / 157.280511 * 100)
+        assert metric(summary, "eps_diluted").yoy_delta == -150.0
+        dilution = flag(summary, "share_dilution")
+        assert (dilution.status, dilution.severity) == ("triggered", "critical")
+        # Without EPS evidence a ratio this close to a whole factor still reads as a split.
+        assert metrics._split_ratio(405.0, 135.0, -0.01, 0.02) == pytest.approx(3.0)
+
     def test_quarterly_split_suppresses_only_the_affected_comparison(
         self, frames: dict[str, pd.DataFrame]
     ) -> None:

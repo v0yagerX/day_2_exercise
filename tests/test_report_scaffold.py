@@ -508,6 +508,16 @@ def test_methodology_uses_model_thresholds(memo: str) -> None:
     assert "(bps)" in appendix and "+120 bps" in appendix
 
 
+def test_methodology_describes_material_small_edits(memo: str) -> None:
+    """Pairs above 0.92 are not simply 'ignored': material small edits are kept (DIF-1)."""
+    appendix = " ".join(section(memo, "## Appendix: Methodology").split())
+    assert "between 0.35 and 0.92 is `modified`" in appendix
+    assert "above 0.92 is ignored as a trivial edit" in appendix
+    assert "unless it contains a material small edit" in appendix
+    assert "negation" in appendix and "changed sentences" in appendix
+    assert "higher is ignored as trivial." not in appendix
+
+
 # ---------------------------------------------------------------------------
 # JSON + files
 # ---------------------------------------------------------------------------

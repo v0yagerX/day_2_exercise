@@ -14,7 +14,7 @@ import logging
 import math
 import os
 from collections import Counter
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1026,6 +1026,11 @@ def _write(path: Path, text: str | bytes, mtime: int) -> Path:
         path.write_text(text, encoding="utf-8")
     os.utime(path, (mtime, mtime))
     return path
+
+
+def datetime_to_ts(day: date) -> float:
+    """Local-time POSIX timestamp of noon on ``day`` (for ``os.utime``)."""
+    return datetime(day.year, day.month, day.day, 12).timestamp()
 
 
 def test_transcript_newest_by_mtime(tmp_path):
@@ -2523,6 +2528,10 @@ def test_earnings_release_for_an_amendment_is_anchored_to_the_original():
     assert fetcher.earnings_release_window(amendment) == (date(2026, 4, 30), date(2026, 8, 8))
     release = select_earnings_release(without_original, amendment)
     assert release.accession_number == UROY_FY_RELEASE
+    # An amendment without a period of report falls back to its own filing date.
+    undated = cand("10-Q/A", date(2026, 12, 10), "0002143673-26-000230", None)
+    release = select_earnings_release([*candidates, undated], undated)
+    assert release.accession_number == UROY_Q2_RELEASE
     # Originals are unchanged: the newest 10-Q still gets the release filed with it.
     current = select_current_filing(candidates)
     assert select_earnings_release(candidates, current).accession_number == UROY_Q2_RELEASE
@@ -2792,12 +2801,6 @@ def test_matching_auto_discovered_transcript_is_not_flagged(tmp_path):
         FakeCompany(standard_filings(), standard_statements()), tmp_path, transcript_path=old
     )
     assert "transcript_possibly_stale" not in codes(explicit)
-
-
-def datetime_to_ts(day: date) -> float:
-    from datetime import datetime
-
-    return datetime(day.year, day.month, day.day, 12).timestamp()
 
 
 # -- FET-11 / RPT-3: unusable transcripts and malformed tickers are input errors -------

@@ -527,6 +527,9 @@ def select_earnings_release(
         if c.form in allowed and "2.02" in c.items and start <= c.filing_date <= end
     ]
     anchor = _release_anchor(current, original)
+    if anchor is None and current.period_of_report is None:
+        anchor = current  # nothing better to go by
+    # An amendment without its original: the first release after the period end.
     reference = anchor.filing_date if anchor is not None else None
     on_or_before = [c for c in pool if reference is not None and c.filing_date <= reference]
     if on_or_before:

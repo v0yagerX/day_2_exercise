@@ -822,8 +822,12 @@ def _render_methodology(bundle: AnalysisBundle) -> str:
         f"{_fmt_threshold_number(FLAG_SBC_PCT_FCF)}% of FCF.",
         "Narrative diff: Risk Factors and MD&A paragraphs are normalized and aligned between "
         f"filings; a pair with similarity between {MODIFIED_MIN_SIMILARITY:.2f} and "
-        f"{MODIFIED_MAX_SIMILARITY:.2f} is `modified`, lower is removed + added, higher is "
-        "ignored as trivial. Diffs are tagged with the keyword radar, ranked by materiality "
+        f"{MODIFIED_MAX_SIMILARITY:.2f} is `modified`, lower is removed + added. A pair above "
+        f"{MODIFIED_MAX_SIMILARITY:.2f} is ignored as a trivial edit (typo, formatting, date "
+        "roll-forward) unless it contains a material small edit (e.g. a negation, modality or "
+        "direction flip, an added or deleted clause, or a changed guidance figure); it is then "
+        "reported as `modified` with only the changed sentences, so its similarity can be "
+        "outside that band. Diffs are tagged with the keyword radar, ranked by materiality "
         f"and capped at {bundle.metadata.max_diffs} per comparison.",
         "Missing inputs are shown as n/a and are never replaced by zero; every gap is listed "
         "under Data Warnings.",

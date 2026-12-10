@@ -125,12 +125,15 @@ _SYNTHESISED_EPS_RTOL = 1e-6
 #: differ by at least ``_SPLIT_MIN_RATIO`` (either direction) and sit close to a split factor:
 #: within ``_SPLIT_HALF_TOLERANCE`` of 3-for-2 / 5-for-2, or ``_SPLIT_WHOLE_TOLERANCE`` of a
 #: whole number >= 2. Without usable EPS evidence the ratio must be at least
-#: ``_SPLIT_MIN_RATIO_NO_EPS``.
+#: ``_SPLIT_MIN_RATIO_NO_EPS`` and within ``_SPLIT_WHOLE_TOLERANCE_NO_EPS`` of a whole number
+#: (a split moves the count by almost exactly its factor; a large issuance such as UROY's
+#: 2.82x in a quarter that swung to a loss usually does not).
 _SPLIT_MIN_RATIO = 1.4
 _SPLIT_HALF_FACTORS = (1.5, 2.5)
 _SPLIT_HALF_TOLERANCE = 0.04
 _SPLIT_WHOLE_TOLERANCE = 0.08
 _SPLIT_MIN_RATIO_NO_EPS = 2.75
+_SPLIT_WHOLE_TOLERANCE_NO_EPS = 0.04
 
 _T = TypeVar("_T")
 FlagUnit = Literal["bps", "%"]
@@ -1773,7 +1776,8 @@ def _split_ratio(
     rose when it fell). EPS x shares is about net income, which a split does not move, so the
     per-share figure moves inversely; issuance that funds earnings (an accretive deal) does
     not. When EPS cannot tell (missing, zero or changing sign) only ratios of at least
-    ``_SPLIT_MIN_RATIO_NO_EPS`` count, so IPO-year conversions are not read as splits.
+    ``_SPLIT_MIN_RATIO_NO_EPS`` within ``_SPLIT_WHOLE_TOLERANCE_NO_EPS`` of a whole number
+    count, so IPO-year conversions and large issuances are not read as splits.
     """
     if shares_new is None or shares_old is None or shares_new <= 0 or shares_old <= 0:
         return None
@@ -1791,7 +1795,9 @@ def _split_ratio(
         eps_ratio = eps_new / eps_old  # same sign: positive
         moved_inversely = eps_ratio < 1.0 if ratio > 1 else eps_ratio > 1.0
         return ratio if moved_inversely else None
-    return ratio if big >= _SPLIT_MIN_RATIO_NO_EPS else None
+    if big < _SPLIT_MIN_RATIO_NO_EPS or abs(big / whole - 1.0) > _SPLIT_WHOLE_TOLERANCE_NO_EPS:
+        return None
+    return ratio
 
 
 def _split_message(
