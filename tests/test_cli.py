@@ -2,19 +2,44 @@
 
 from __future__ import annotations
 
+import io
 import json
+import os
+import stat
+from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
+from rich.console import Console
 from typer.testing import CliRunner
 
 import earnings_analyzer
 from earnings_analyzer import cli, diff_engine, fetcher, pipeline, report_scaffold
-from earnings_analyzer.models import AnalysisBundle, FetchResult
-from tests.bundle_factory import make_bundle, make_fetch_result
+from earnings_analyzer.models import (
+    QUALITATIVE_SECTIONS,
+    AnalysisBundle,
+    AnalysisWarning,
+    FetchResult,
+)
+from tests.bundle_factory import FETCHER_WARNING, make_bundle, make_fetch_result
 
 ENV = {"COLUMNS": "200", "NO_COLOR": "1"}
+
+
+@pytest.fixture(autouse=True)
+def _umask_022() -> Iterator[None]:
+    """Deterministic file modes for the permission assertions."""
+    old = os.umask(0o022)
+    yield
+    os.umask(old)
+
+
+def _render(renderable: Any) -> str:
+    console = Console(width=200, no_color=True, record=True, file=io.StringIO())
+    console.print(renderable)
+    return console.export_text()
 
 
 @pytest.fixture
@@ -192,11 +217,77 @@ def test_build_happy_path(runner: CliRunner, backend: FakeBackend, tmp_path: Pat
         "1 of 5 triggered: ar_outpacing_revenue (1 insufficient data)",
         "6 added / 4 removed / 7 modified (17 total, 12 kept)",
         "2 added / 1 removed / 1 modified (4 total, 4 kept)",
-        "3 (see Data Warnings in the memo)",
+        "2 warnings, 1 note (see Data Warnings in the memo)",
+        "Q3 2026 · QoQ vs Q2 2026 · YoY vs Q3 2025",  # metrics period
+        "8-K filed 2026-11-04 · EX-99.1",
         str(bundle_path),
         str(memo_path),
     ):
         assert expected in out, expected
+    assert "unverified" not in out
+    lines = out.splitlines()
+    assert f"Bundle: {bundle_path}" in lines and f"Memo: {memo_path}" in lines
+    assert lines.index(f"Bundle: {bundle_path}") + 1 == lines.index(f"Memo: {memo_path}")
+    assert lines[-1].startswith("Next: run the analyze-earnings skill")
+    assert all(stat.S_IMODE(p.stat().st_mode) == 0o644 for p in (bundle_path, memo_path))
+
+
+def test_build_plain_path_lines_are_never_wrapped(
+    runner: CliRunner, backend: FakeBackend, tmp_path: Path
+) -> None:
+    out_dir = tmp_path / ("very-long-reports-folder-name-" * 4) / "reports"
+    result = runner.invoke(
+        cli.app, ["build", "AMD", "--out-dir", str(out_dir)], env={**ENV, "COLUMNS": "40"}
+    )
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    assert f"Bundle: {out_dir / 'AMD' / '2026-11-04_10-Q_bundle.json'}" in lines
+    assert f"Memo: {out_dir / 'AMD' / '2026-11-04_10-Q_memo.md'}" in lines
+
+
+def test_build_summary_marks_unverified_metrics_period() -> None:
+    bundle = make_bundle()
+    current = bundle.metadata.current_filing.model_copy(update={"fiscal_period_label": None})
+    unverified = bundle.model_copy(
+        update={
+            "metadata": bundle.metadata.model_copy(update={"current_filing": current}),
+            "financials": bundle.financials.model_copy(update={"current_period": "Q1 2027"}),
+        }
+    )
+    artifacts = report_scaffold.artifact_paths(unverified, Path("reports"))
+    text = _render(cli.render_build_summary(unverified, artifacts))
+    assert "Metrics period" in text
+    assert (
+        "Q1 2027 · QoQ vs Q2 2026 · YoY vs Q3 2025 (unverified: newest statement column, may be "
+        "an earlier period)"
+    ) in text
+    differs = bundle.model_copy(
+        update={"financials": bundle.financials.model_copy(update={"current_period": "Q2 2026"})}
+    )
+    assert "(differs from the filing's fiscal period Q3 2026)" in _render(
+        cli.render_build_summary(differs, artifacts)
+    )
+
+
+def test_build_summary_flags_sequential_comparator_two_quarters_back() -> None:
+    bundle = make_bundle()
+    spans = AnalysisWarning(
+        source="fetcher",
+        code="sequential_spans_annual_report",
+        message="The sequential narrative diff compares against the 10-Q two quarters back.",
+        severity="info",
+    )
+    meta = bundle.metadata.model_copy(
+        update={"earnings_release_truncated": True, "transcript_truncated": True}
+    )
+    flagged = bundle.model_copy(update={"warnings": [*bundle.warnings, spans], "metadata": meta})
+    text = _render(
+        cli.render_build_summary(flagged, report_scaffold.artifact_paths(flagged, Path("r")))
+    )
+    assert "two quarters back (the 10-K in between is not diffed)" in text
+    assert "EX-99.1 · text truncated" in text
+    assert "2026-11-04_q3_call.txt (text truncated)" in text
+    assert "2 warnings, 2 notes" in text
 
 
 def test_build_annual_summary(
@@ -230,11 +321,86 @@ def test_build_keeps_filled_memo_and_force_overwrites(
     assert kept.exit_code == 0, kept.output
     assert "kept: already contains Claude's analysis; use --force" in kept.output
     assert memo_path.read_text("utf-8") == filled
+    assert kept.output.splitlines()[-1] == (
+        "Next: run the analyze-earnings skill in Claude Code to fill the pending sections "
+        "(financial_quality, diff_audit, kpi_guidance, bear_bull, questions) of "
+        "2026-11-04_10-Q_memo.md."
+    )
 
     forced = runner.invoke(cli.app, [*args, "--force"], env=ENV)
     assert forced.exit_code == 0, forced.output
     assert "kept:" not in forced.output
     assert memo_path.read_text("utf-8") == report_scaffold.render_memo(backend.bundle)
+
+
+def _fill_memo(memo_path: Path) -> str:
+    text = memo_path.read_text("utf-8")
+    for section_id, _ in QUALITATIVE_SECTIONS:
+        text = text.replace(
+            report_scaffold.placeholder_block(section_id), f"- Analysis for {section_id}."
+        )
+    memo_path.write_text(text, encoding="utf-8")
+    return text
+
+
+def test_build_complete_memo_has_nothing_to_do(
+    runner: CliRunner, backend: FakeBackend, tmp_path: Path
+) -> None:
+    args = ["build", "AMD", "--out-dir", str(tmp_path)]
+    assert runner.invoke(cli.app, args, env=ENV).exit_code == 0
+    memo_path = tmp_path / "AMD" / "2026-11-04_10-Q_memo.md"
+    bundle_path = memo_path.with_name("2026-11-04_10-Q_bundle.json")
+    filled = _fill_memo(memo_path)
+    bundle_bytes = bundle_path.read_bytes()
+    # a later same-input run (new timestamp) keeps both files
+    backend.bundle = backend.bundle.model_copy(
+        update={
+            "metadata": backend.bundle.metadata.model_copy(
+                update={"generated_at": datetime(2026, 11, 6, 8, 0, tzinfo=UTC)}
+            )
+        }
+    )
+    result = runner.invoke(cli.app, args, env=ENV)
+    assert result.exit_code == 0, result.output
+    assert "kept: already contains Claude's analysis" in result.output
+    assert result.output.splitlines()[-1] == "Memo already complete; nothing to do."
+    assert "Next:" not in result.output
+    assert memo_path.read_text("utf-8") == filled
+    assert bundle_path.read_bytes() == bundle_bytes
+
+
+def test_build_refuses_rebuild_that_would_desync_filled_memo(
+    runner: CliRunner, backend: FakeBackend, tmp_path: Path
+) -> None:
+    args = ["build", "AMD", "--out-dir", str(tmp_path)]
+    assert runner.invoke(cli.app, args, env=ENV).exit_code == 0
+    memo_path = tmp_path / "AMD" / "2026-11-04_10-Q_memo.md"
+    bundle_path = memo_path.with_name("2026-11-04_10-Q_bundle.json")
+    filled = _fill_memo(memo_path)
+    bundle_bytes = bundle_path.read_bytes()
+    bundle = backend.bundle
+    backend.bundle = bundle.model_copy(
+        update={
+            "metadata": bundle.metadata.model_copy(update={"max_diffs": 5}),
+            "filing_diff": bundle.filing_diff.model_copy(
+                update={"diffs": bundle.filing_diff.diffs[:5]}
+            ),
+        }
+    )
+    result = runner.invoke(cli.app, [*args, "--max-diffs", "5"], env=ENV)
+    assert result.exit_code == 1, result.output
+    out = result.output
+    assert "Memo was written from a different bundle" in out
+    assert "17 before cap, 5 retained" in out
+    assert "--force" in out and "discards the analysis" in out
+    assert "Move or rename the memo" in out
+    assert "Traceback" not in out and "StaleMemoError" not in out
+    assert memo_path.read_text("utf-8") == filled
+    assert bundle_path.read_bytes() == bundle_bytes
+
+    forced = runner.invoke(cli.app, [*args, "--max-diffs", "5", "--force"], env=ENV)
+    assert forced.exit_code == 0, forced.output
+    assert AnalysisBundle.model_validate_json(bundle_path.read_text("utf-8")) == backend.bundle
 
 
 def test_build_with_keywords_file(runner: CliRunner, backend: FakeBackend, tmp_path: Path) -> None:
@@ -310,10 +476,31 @@ def test_fetch_prints_summary(runner: CliRunner, backend: FakeBackend, tmp_path:
         "items 2.02, 9.01 · EX-99.1",
         "auto_discovered",
         str(tmp_path / "AMD"),
-        "[fetcher:fiscal_period_label_unverified]",
+        "1 warning, 0 notes",
+        "  - [fetcher:fiscal_period_label_unverified]",
     ):
         assert expected in out, expected
     assert not any(tmp_path.iterdir())  # fetch writes no reports
+
+
+def test_fetch_summary_windows_safe_cache_path_and_notes(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    note = AnalysisWarning(
+        source="fetcher",
+        code="transcript_not_found",
+        message="No transcript supplied.",
+        severity="info",
+    )
+    fetched = make_fetch_result(warnings=[FETCHER_WARNING, note]).model_copy(
+        update={"ticker": "CON"}
+    )
+    monkeypatch.setattr(fetcher, "fetch_analysis_inputs", lambda *a, **k: fetched)
+    result = runner.invoke(cli.app, ["fetch", "CON", "--cache-dir", str(tmp_path)], env=ENV)
+    assert result.exit_code == 0, result.output
+    assert str(tmp_path / "_CON") in result.output
+    assert "1 warning, 1 note" in result.output
+    assert "  - note [fetcher:transcript_not_found] No transcript supplied." in result.output
 
 
 # ---------------------------------------------------------------------------
@@ -358,6 +545,26 @@ def test_fetch_error_exit_code_1(
     assert result.exit_code == 1
     assert "SEC fetch failed" in result.output
     assert "Unknown ticker 'ZZZZ'" in result.output
+    assert "Traceback" not in result.output
+
+
+@pytest.mark.parametrize("command", ["build", "fetch"])
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Invalid ticker 'AM D': use letters, digits, '.' or '-' (e.g. AMD, BRK-B).",
+        "Transcript file is empty: call.md",
+    ],
+)
+def test_input_error_exit_code_2(
+    runner: CliRunner, monkeypatch: pytest.MonkeyPatch, command: str, message: str
+) -> None:
+    monkeypatch.setattr(fetcher, "fetch_analysis_inputs", _raiser(fetcher.InputError(message)))
+    result = runner.invoke(cli.app, [command, "AM D"], env=ENV)
+    assert result.exit_code == 2
+    assert "Invalid input" in result.output
+    assert "SEC fetch failed" not in result.output
+    assert message.split(":")[0] in result.output
     assert "Traceback" not in result.output
 
 

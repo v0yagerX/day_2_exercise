@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 
 import pandas as pd
 import pytest
@@ -671,11 +672,20 @@ class TestIncomeMetrics:
         assert metric(summary, "revenue").current is None
         assert len(warnings_with(summary, "missing_line_item", "Revenue not found")) == 1
 
-    def test_q4_eps_is_kept_unrounded_and_annotated(self, frames: dict[str, pd.DataFrame]) -> None:
+    def test_synthesised_q4_eps_is_rederived_from_q4_shares(
+        self, frames: dict[str, pd.DataFrame]
+    ) -> None:
+        # The frame's Q4 2025 EPS 0.92359... is edgartools' Q4 NI / FY shares (1,511 / 1,636).
+        # Q4 shares = 4 x 1,636 - (1,626 + 1,630 + 1,641) = 1,647 -> 1,511 / 1,647 (AMD: $0.92).
         summary = run(frames, current_period="Q1 2026")
         eps = metric(summary, "eps_diluted")
-        assert eps.prior_qoq == 0.9235941320293398  # reported raw values are never rounded
-        assert "derived by edgartools" in (eps.note or "")
+        assert eps.prior_qoq == r4(1511 / 1647) == 0.9174
+        assert eps.qoq_delta == r4((0.84 - 0.9174) / 0.9174 * 100)
+        assert "Q4 2025 diluted EPS is not reported in XBRL" in (eps.note or "")
+        assert "8-K earnings release figure is authoritative" in (eps.note or "")
+        derived = [w for w in summary.warnings if w.code == "q4_per_share_derived"]
+        assert len(derived) == 1 and derived[0].severity == "info"
+        assert "0.9174" in derived[0].message and "1,647,000,000" in derived[0].message
 
 
 class TestCashFlowMetrics:
@@ -773,13 +783,26 @@ class TestCapitalAllocation:
         sbc_flag = flag(summary, "sbc_excessive")
         assert sbc_flag.status == "insufficient_data" and sbc_flag.severity == "info"
 
-    def test_diluted_shares_and_q4_gap(self, frames: dict[str, pd.DataFrame]) -> None:
+    def test_diluted_shares_and_derived_q4_gap(self, frames: dict[str, pd.DataFrame]) -> None:
         shares = metric(run(frames), "diluted_shares")
         assert shares.current == 1661 * M
         assert shares.yoy_delta == r4((1661 - 1641) / 1641 * 100)
         q1 = run(frames, current_period="Q1 2026")
         shares_q1 = metric(q1, "diluted_shares")
+        # edgartools leaves Q4 2025 empty: 4 x FY 2025 (1,636) - Q1..Q3 2025 (1,626/1,630/1,641).
+        assert shares_q1.prior_qoq == (4 * 1636 - 1626 - 1630 - 1641) * M == 1647 * M
+        assert shares_q1.qoq_delta == r4((1650 - 1647) / 1647 * 100)
+        assert "derived as 4 x the FY 2025 weighted average" in (shares_q1.note or "")
+        assert not warnings_with(q1, "missing_line_item", "Q4 2025")
+
+    def test_q4_shares_not_derivable_keeps_gap(self, frames: dict[str, pd.DataFrame]) -> None:
+        set_value(
+            frames["income"], "WeightedAverageNumberOfDilutedSharesOutstanding", "Q2 2025", NAN
+        )
+        q1 = run(frames, current_period="Q1 2026")
+        shares_q1 = metric(q1, "diluted_shares")
         assert shares_q1.prior_qoq is None and shares_q1.qoq_delta is None
+        assert "Q2 2025 diluted share count is not available" in (shares_q1.note or "")
         assert len(warnings_with(q1, "missing_line_item", "Q4 2025")) == 1
 
     def test_dividends_absent_and_buybacks(self, frames: dict[str, pd.DataFrame]) -> None:
@@ -952,9 +975,20 @@ class TestBalanceSheet:
         ar_flag = flag(summary, "ar_outpacing_revenue")
         expected = r4(((6315 - 6192) / 6192 - (10270 - 7658) / 7658) * 100 * 100)
         assert (ar_flag.status, ar_flag.observed) == ("clear", expected)
-        # edgartools leaves Q4 weighted-average shares empty: no FY proxy is substituted.
-        assert metric(summary, "diluted_shares").current is None
+        # edgartools leaves Q4 weighted-average shares empty: the FY average is never used as a
+        # proxy; Q4 2025 is derived from FY 2025 and Q1-Q3 2025, Q4 2024 is not derivable (Q1-Q3
+        # 2024 are not in the frame), so the dilution flag cannot be evaluated.
+        shares = metric(summary, "diluted_shares")
+        assert (shares.current, shares.prior_yoy) == (1647 * M, None)
+        assert "Q1 2024, Q2 2024, Q3 2024 diluted share counts are not available" in (
+            shares.note or ""
+        )
         assert flag(summary, "share_dilution").status == "insufficient_data"
+        eps = metric(summary, "eps_diluted")
+        assert (eps.current, eps.prior_yoy) == (0.9174, None)
+        not_derivable = [w for w in summary.warnings if w.code == "q4_eps_not_derivable"]
+        assert len(not_derivable) == 1 and not_derivable[0].severity == "warning"
+        assert not_derivable[0].message.startswith("Q4 2024 diluted EPS is not reported in XBRL")
         assert not warnings_with(summary, "period_not_found", "balance sheet")
 
 
@@ -1290,7 +1324,11 @@ class TestPeriodTables:
         assert rows["revenue"].values[0] == 13377 * M
         assert rows["gross_margin"].values[0] == 53.8985
         assert rows["gross_margin"].unit == "%"
-        assert rows["diluted_shares"].values[3] is None  # Q4 2025 NaN gap
+        # Q4 2025: NaN in the frame, derived as 4 x FY 2025 - (Q1 + Q2 + Q3 2025).
+        assert rows["diluted_shares"].values[3] == 1647 * M
+        # Q4 2024: Q1-Q3 2024 are not in the frame, so neither shares nor EPS are derivable.
+        assert rows["diluted_shares"].values[7] is None
+        assert rows["eps_diluted"].values[7] is None
         assert rows["free_cash_flow"].values == [
             (o - c) * M
             for o, c in zip(
@@ -1299,7 +1337,7 @@ class TestPeriodTables:
                 strict=True,
             )
         ]
-        assert rows["eps_diluted"].values[3] == 0.9235941320293398
+        assert rows["eps_diluted"].values[3] == r4(1511 / 1647)  # not edgartools' 0.92359...
         assert rows["operating_margin"].values[5] == r4(-134 / 7685 * 100)
         for row in table.rows:
             assert len(row.values) == len(table.periods)
@@ -1421,3 +1459,880 @@ class TestSummarizeStatements:
             "period_basis": "annual",
             "current_period": "FY 2025",
         }
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 regressions: Q4 per-share derivation (MET-1)
+# ---------------------------------------------------------------------------
+
+# Apple, from the edgartools company-facts frames (fiscal year ends in September). Q4 EPS is
+# edgartools' Q4 NI / FY shares estimate; Q4 diluted shares are empty.
+AAPL_Q_PERIODS = [
+    "Q4 2026",
+    "Q3 2026",
+    "Q2 2026",
+    "Q1 2026",
+    "Q4 2025",
+    "Q3 2025",
+    "Q2 2025",
+    "Q1 2025",
+]
+AAPL_INCOME_Q: list[Row] = [
+    (
+        "NetIncomeLoss",
+        "Net Income (Loss) Attributable to Parent",
+        [30711, 29789, 29578, 42097, 27466, 23434, 24780, 36330],
+        M,
+    ),
+    (
+        "EarningsPerShareDiluted",
+        "Earnings Per Share, Diluted",
+        [2.0863017385644023, 2.02, 2.01, 2.84, 1.830493478142211, 1.57, 1.65, 2.4],
+        1.0,
+    ),
+    (
+        "WeightedAverageNumberOfDilutedSharesOutstanding",
+        "Weighted Average Number of Shares Outstanding, Diluted",
+        [NAN, 14_714_676, 14_725_873, 14_810_356, NAN, 14_948_179, 15_056_133, 15_150_865],
+        1000.0,
+    ),
+]
+AAPL_INCOME_FY: list[Row] = [
+    (
+        "NetIncomeLoss",
+        "Net Income (Loss) Attributable to Parent",
+        [132175, 112010, 93736],
+        M,
+    ),
+    ("EarningsPerShareDiluted", "Earnings Per Share, Diluted", [8.98, 7.46, 6.08], 1.0),
+    (
+        "WeightedAverageNumberOfDilutedSharesOutstanding",
+        "Weighted Average Number of Shares Outstanding, Diluted",
+        [14_720_306, 15_004_697, 15_408_095],
+        1000.0,
+    ),
+]
+
+# Microsoft (fiscal year ends in June): the Q1 FY2027 10-Q compares against fiscal Q4 2026.
+MSFT_Q_PERIODS = [
+    "Q1 2027",
+    "Q4 2026",
+    "Q3 2026",
+    "Q2 2026",
+    "Q1 2026",
+    "Q4 2025",
+    "Q3 2025",
+    "Q2 2025",
+]
+MSFT_INCOME_Q: list[Row] = [
+    (
+        "RevenueFromContractWithCustomerExcludingAssessedTax",
+        "Revenue",
+        [92279, 90007, 82886, 81273, 77673, 76441, 70066, 69632],
+        M,
+    ),
+    (
+        "NetIncomeLoss",
+        "Net Income (Loss) Attributable to Parent",
+        [36629, 35766, 31778, 38458, 27747, 27233, 25824, 24108],
+        M,
+    ),
+    (
+        "EarningsPerShareDiluted",
+        "Earnings Per Share, Diluted",
+        [4.92, 4.7988729370723195, 4.27, 5.16, 3.72, 3.648091091761554, 3.46, 3.23],
+        1.0,
+    ),
+    (
+        "WeightedAverageNumberOfDilutedSharesOutstanding",
+        "Weighted Average Number of Shares Outstanding, Diluted",
+        [7446, NAN, 7445, 7460, 7466, NAN, 7461, 7468],
+        M,
+    ),
+]
+MSFT_INCOME_FY: list[Row] = [
+    (
+        "RevenueFromContractWithCustomerExcludingAssessedTax",
+        "Revenue",
+        [331839, 281724, 245122],
+        M,
+    ),
+    ("NetIncomeLoss", "Net Income (Loss) Attributable to Parent", [133749, 101832, 88136], M),
+    ("EarningsPerShareDiluted", "Earnings Per Share, Diluted", [17.95, 13.64, 11.8], 1.0),
+    (
+        "WeightedAverageNumberOfDilutedSharesOutstanding",
+        "Weighted Average Number of Shares Outstanding, Diluted",
+        [7453, 7465, 7469],
+        M,
+    ),
+]
+FY_2026_PERIODS = ["FY 2026", "FY 2025", "FY 2024"]
+
+# JPMorgan: diluted EPS divides net income available to common (after preferred dividends).
+JPM_Q_PERIODS = ["Q1 2026", "Q4 2025", "Q3 2025", "Q2 2025", "Q1 2025"]
+JPM_INCOME_Q: list[Row] = [
+    ("NetIncomeLoss", "Net Income", [16494, 13025, 14393, 14987, 14643], M),
+    (
+        "NetIncomeLossAvailableToCommonStockholdersBasic",
+        "Net income applicable to common stockholders",
+        [16148, 12690, 14043, 14630, 14317],
+        M,
+    ),
+    (
+        "EarningsPerShareDiluted",
+        "Earnings Per Share, Diluted",
+        [5.94, 4.562286536041704, 5.07, 5.24, 5.07],
+        1.0,
+    ),
+    (
+        "WeightedAverageNumberOfDilutedSharesOutstanding",
+        "Weighted Average Number of Shares Outstanding, Diluted",
+        [2720.2, NAN, 2767.6, 2793.7, 2824.3],
+        M,
+    ),
+]
+JPM_INCOME_FY: list[Row] = [
+    ("NetIncomeLoss", "Net Income", [57048, 58471], M),
+    (
+        "NetIncomeLossAvailableToCommonStockholdersBasic",
+        "Net income applicable to common stockholders",
+        [55681, 56868],
+        M,
+    ),
+    ("EarningsPerShareDiluted", "Earnings Per Share, Diluted", [20.02, 19.75], 1.0),
+    (
+        "WeightedAverageNumberOfDilutedSharesOutstanding",
+        "Weighted Average Number of Shares Outstanding, Diluted",
+        [2781.5, 2879.0],
+        M,
+    ),
+]
+
+
+def raw_rows(summary: FinancialSummary) -> dict[str, list[float | None]]:
+    return {row.key: row.values for row in summary.raw_period_table.rows}
+
+
+def raw_value(summary: FinancialSummary, key: str, period: str) -> float | None:
+    return raw_rows(summary)[key][summary.raw_period_table.periods.index(period)]
+
+
+class TestQ4PerShareDerivation:
+    def test_aapl_q4_eps_matches_the_8k_not_the_fy_share_estimate(self) -> None:
+        summary = compute_financial_summary(
+            build_frame(AAPL_INCOME_Q, AAPL_Q_PERIODS),
+            None,
+            None,
+            annual_income=build_frame(AAPL_INCOME_FY, FY_2026_PERIODS),
+        )
+        # Q4 FY2026: 4 x 14,720,306k - (14,810,356k + 14,725,873k + 14,714,676k)
+        # = 14,630,319k (8-K: 14,630,318k); 30,711M / 14,630,319k = 2.0991 (8-K: $2.10),
+        # not edgartools' 30,711M / 14,720,306k = 2.0863.
+        assert raw_value(summary, "diluted_shares", "Q4 2026") == 14_630_319_000
+        assert raw_value(summary, "eps_diluted", "Q4 2026") == 2.0991
+        # Q4 FY2025: 14,863,611k (8-K: 14,863,609k) -> 1.8479 (8-K: $1.85).
+        assert raw_value(summary, "diluted_shares", "Q4 2025") == 14_863_611_000
+        assert raw_value(summary, "eps_diluted", "Q4 2025") == 1.8479
+        # Reported quarters are untouched.
+        assert raw_value(summary, "eps_diluted", "Q3 2026") == 2.02
+
+    def test_aapl_fiscal_q1_uses_the_derived_q4_as_qoq_base(self) -> None:
+        summary = compute_financial_summary(
+            build_frame(AAPL_INCOME_Q, AAPL_Q_PERIODS),
+            None,
+            None,
+            annual_income=build_frame(AAPL_INCOME_FY, FY_2026_PERIODS),
+            current_period="Q1 2026",
+        )
+        eps = metric(summary, "eps_diluted")
+        assert (eps.current, eps.prior_qoq, eps.prior_yoy) == (2.84, 1.8479, 2.4)
+        assert eps.qoq_delta == r4((2.84 - 1.8479) / 1.8479 * 100)
+        shares = metric(summary, "diluted_shares")
+        assert shares.prior_qoq == 14_863_611_000
+        assert shares.qoq_delta == r4((14_810_356 - 14_863_611) / 14_863_611 * 100)
+
+    def test_msft_fiscal_q1_qoq_eps_base(self) -> None:
+        summary = compute_financial_summary(
+            build_frame(MSFT_INCOME_Q, MSFT_Q_PERIODS),
+            None,
+            None,
+            annual_income=build_frame(MSFT_INCOME_FY, FY_2026_PERIODS),
+            current_period="Q1 2027",
+        )
+        eps = metric(summary, "eps_diluted")
+        # 4 x 7,453M - (7,466M + 7,460M + 7,445M) = 7,441M (8-K: 7,443M);
+        # 35,766M / 7,441M = 4.8066 (8-K: $4.81), not 4.7989.
+        assert eps.prior_qoq == r4(35766 / 7441) == 4.8066
+        assert eps.qoq_delta == r4((4.92 - 4.8066) / 4.8066 * 100) == 2.3593
+        assert metric(summary, "diluted_shares").prior_qoq == 7441 * M
+        assert "derived as Q4 2026 net income" in (eps.note or "")
+        # Q4 2025 cannot be derived: Q1 2025 is outside the 8-quarter frame.
+        assert raw_value(summary, "eps_diluted", "Q4 2025") is None
+
+    def test_jpm_q4_eps_uses_income_available_to_common(self) -> None:
+        summary = compute_financial_summary(
+            build_frame(JPM_INCOME_Q, JPM_Q_PERIODS),
+            None,
+            None,
+            annual_income=build_frame(JPM_INCOME_FY, ["FY 2025", "FY 2024"]),
+            current_period="Q1 2026",
+        )
+        eps = metric(summary, "eps_diluted")
+        # 4 x 2,781.5M - (2,824.3 + 2,793.7 + 2,767.6) = 2,740.4M; 12,690M / 2,740.4M = 4.6307
+        # (reported $4.63). Using the 13,025M headline net income would give 4.7530.
+        assert eps.prior_qoq == r4(12690 / 2740.4) == 4.6307
+        assert "NetIncomeLossAvailableToCommonStockholdersBasic" in (eps.note or "")
+        derived = [w for w in summary.warnings if w.code == "q4_per_share_derived"]
+        assert "net income available to common stockholders" in derived[0].message
+
+    def test_reported_whole_cent_q4_eps_is_kept(self, frames: dict[str, pd.DataFrame]) -> None:
+        set_value(frames["income"], "EarningsPerShareDiluted", "Q4 2025", 0.92)
+        summary = run(frames, current_period="Q1 2026")
+        eps = metric(summary, "eps_diluted")
+        assert eps.prior_qoq == 0.92
+        assert "not reported in XBRL" not in (eps.note or "")
+        # The missing share count is still derived (and noted as info).
+        assert metric(summary, "diluted_shares").prior_qoq == 1647 * M
+        notes = [w for w in summary.warnings if w.code == "q4_per_share_derived"]
+        assert len(notes) == 1 and notes[0].severity == "info"
+        assert "diluted weighted-average shares are not reported" in notes[0].message
+
+    def test_whole_cent_value_equal_to_fy_share_estimate_is_rederived(
+        self, frames: dict[str, pd.DataFrame]
+    ) -> None:
+        # 1,505.12M / 1,636M FY shares is exactly $0.92: still edgartools' estimate.
+        set_value(frames["income"], "NetIncomeLoss", "Q4 2025", 1505.12 * M)
+        set_value(frames["income"], "EarningsPerShareDiluted", "Q4 2025", 0.92)
+        summary = run(frames, current_period="Q1 2026")
+        assert metric(summary, "eps_diluted").prior_qoq == r4(1505.12 / 1647)
+
+    def test_missing_q3_shares_makes_q4_eps_unavailable(
+        self, frames: dict[str, pd.DataFrame]
+    ) -> None:
+        set_value(
+            frames["income"], "WeightedAverageNumberOfDilutedSharesOutstanding", "Q3 2025", NAN
+        )
+        summary = run(frames, current_period="Q1 2026")
+        eps = metric(summary, "eps_diluted")
+        assert eps.prior_qoq is None and eps.qoq_delta is None
+        assert eps.current == 0.84 and eps.yoy_delta == r4((0.84 - 0.44) / 0.44 * 100)
+        assert "Q3 2025 diluted share count is not available" in (eps.note or "")
+        warning = next(w for w in summary.warnings if w.code == "q4_eps_not_derivable")
+        assert warning.severity == "warning"
+        assert warning.message == (
+            "Q4 2025 diluted EPS is not reported in XBRL and could not be derived (the Q3 2025 "
+            "diluted share count is not available); it is shown as n/a rather than the "
+            "edgartools full-year-share estimate."
+        )
+
+    def test_derived_count_far_from_q3_is_rejected(self, frames: dict[str, pd.DataFrame]) -> None:
+        # A 1,800M FY average would put Q4 at 4 x 1,800 - 4,897 = 2,303M, 40% above Q3.
+        set_value(
+            frames["annual_income"],
+            "WeightedAverageNumberOfDilutedSharesOutstanding",
+            "FY 2025",
+            1800 * M,
+        )
+        summary = run(frames, current_period="Q1 2026")
+        assert metric(summary, "eps_diluted").prior_qoq is None
+        assert metric(summary, "diluted_shares").prior_qoq is None
+        assert "more than 5% away from the Q3 2025 count of 1,641,000,000" in (
+            metric(summary, "eps_diluted").note or ""
+        )
+
+    def test_missing_q4_eps_is_derived_too(self, frames: dict[str, pd.DataFrame]) -> None:
+        set_value(frames["income"], "EarningsPerShareDiluted", "Q4 2025", NAN)
+        summary = run(frames, current_period="Q1 2026")
+        assert metric(summary, "eps_diluted").prior_qoq == 0.9174
+        assert not warnings_with(summary, "missing_line_item", "Diluted EPS")
+
+    def test_annual_basis_fy_eps_is_untouched(self, frames: dict[str, pd.DataFrame]) -> None:
+        eps = metric(run(frames, period_basis="annual"), "eps_diluted")
+        assert (eps.current, eps.prior_yoy) == (2.65, 1.0)
+
+
+# ---------------------------------------------------------------------------
+# Cash / debt candidates and composition (MET-2)
+# ---------------------------------------------------------------------------
+
+NVDA_BS_PERIODS = ["Q3 2027", "Q2 2027", "Q3 2026"]
+
+
+def nvda_like_balance(sti_rows: list[Row]) -> pd.DataFrame:
+    rows: list[Row] = [
+        (
+            "CashAndCashEquivalentsAtCarryingValue",
+            "Cash and Cash Equivalents, at Carrying Value",
+            [29089, 22443, 11486],
+            M,
+        ),
+        *sti_rows,
+        ("LongTermDebtNoncurrent", "Long-term Debt, Noncurrent", [32371, 32366, 7468], M),
+        ("DebtCurrent", "Debt, Current", [0, 1000, 999], M),
+    ]
+    return build_frame(rows, NVDA_BS_PERIODS)
+
+
+def nvda_like_income() -> pd.DataFrame:
+    return build_frame(
+        [("Revenues", "Revenues", [57006, 46743, 35082], M)],
+        NVDA_BS_PERIODS,
+    )
+
+
+class TestCashDebtComposition:
+    def test_debt_securities_current_counts_as_short_term_investments(self) -> None:
+        bs = nvda_like_balance(
+            [
+                ("DebtSecuritiesCurrent", "Marketable debt securities", [24423, 21000, NAN], M),
+                ("MarketableSecuritiesCurrent", "Marketable Securities", [NAN, NAN, 49122], M),
+                ("EquitySecuritiesFvNi", "Equity securities", [44219, 40000, 30000], M),
+            ]
+        )
+        summary = compute_financial_summary(nvda_like_income(), bs, None)
+        cash = metric(summary, "cash_and_st_investments")
+        # Equity securities are not short-term debt investments: never included.
+        assert (cash.current, cash.prior_qoq, cash.prior_yoy) == (
+            (29089 + 24423) * M,
+            (22443 + 21000) * M,
+            (11486 + 49122) * M,
+        )
+        # Different tags, same kind of line item: like-for-like, the delta is computed.
+        assert cash.yoy_delta == r4((53512 - 60608) / 60608 * 100)
+        assert metric(summary, "net_cash").current == (53512 - 32371) * M
+        assert "inconsistent_composition" not in warning_codes(summary)
+
+    def test_cash_only_vs_cash_plus_sti_suppresses_the_delta(
+        self, frames: dict[str, pd.DataFrame]
+    ) -> None:
+        set_value(frames["annual_balance_sheet"], "ShortTermInvestments", "FY 2025", NAN)
+        summary = run(frames, period_basis="annual")
+        cash = metric(summary, "cash_and_st_investments")
+        assert (cash.current, cash.prior_yoy, cash.yoy_delta) == (5539 * M, (3787 + 1345) * M, None)
+        assert "YoY change not computed" in (cash.note or "")
+        net = metric(summary, "net_cash")
+        assert net.current is not None and net.prior_yoy is not None
+        assert net.yoy_delta is None
+        # Debt is built the same way in both years: its delta is still computed.
+        assert metric(summary, "total_debt").yoy_delta is not None
+        composition = [w for w in summary.warnings if w.code == "inconsistent_composition"]
+        assert len(composition) == 1
+        assert composition[0].severity == "warning"
+        assert composition[0].message.startswith(
+            "FY 2025 Cash & Short-Term Investments includes cash and cash equivalents only, but "
+            "FY 2024 includes cash and cash equivalents plus short-term investments."
+        )
+        assert "Net Cash / (Net Debt)" in composition[0].message
+
+    def test_debt_without_current_portion_vs_with(self, frames: dict[str, pd.DataFrame]) -> None:
+        set_value(frames["balance_sheet"], "LongTermDebtCurrent", "Q3 2025", NAN)
+        summary = run(frames)
+        debt = metric(summary, "total_debt")
+        assert debt.prior_yoy == 2347 * M and debt.yoy_delta is None
+        assert debt.qoq_delta == r4((7079 - 3226) / 3226 * 100)  # Q2 2026 is like-for-like
+        assert metric(summary, "net_cash").yoy_delta is None
+        assert len(warnings_with(summary, "inconsistent_composition", "long-term debt only")) == 1
+
+    def test_current_maturities_vs_short_term_borrowings_are_like_for_like(
+        self, frames: dict[str, pd.DataFrame]
+    ) -> None:
+        # Q1 2026: noncurrent + current maturities; Q1 2025: noncurrent + short-term debt.
+        summary = run(frames, current_period="Q1 2026")
+        debt = metric(summary, "total_debt")
+        assert debt.yoy_delta == r4(((2350 + 874) - (3217 + 947)) / (3217 + 947) * 100)
+        assert "inconsistent_composition" not in warning_codes(summary)
+
+    def test_notes_and_loans_payable_is_a_last_resort_borrowing(self) -> None:
+        periods = ["Q3 2026", "Q2 2026", "Q3 2025"]
+        rows: list[Row] = [
+            ("CashAndCashEquivalentsAtCarryingValue", "Cash", [10000, 10000, 10000], M),
+            ("LongTermDebtNoncurrent", "Long-term debt", [41000, 41500, 42000], M),
+            ("LongTermDebtCurrent", "Current maturities", [500, 1200, 2100], M),
+            # Coca-Cola's current "Loans and notes payable" line.
+            ("NotesAndLoansPayable", "Loans and notes payable", [73, 48, 1551], M),
+        ]
+        summary = compute_financial_summary(None, build_frame(rows, periods), None)
+        debt = metric(summary, "total_debt")
+        assert debt.current == (41000 + 500 + 73) * M
+        assert "NotesAndLoansPayable read as short-term loans and notes payable" in (
+            debt.note or ""
+        )
+        # Commercial paper (unambiguous) wins over the generic element when both exist.
+        rows.append(("CommercialPaper", "Commercial paper", [60, 40, 1495], M))
+        debt = metric(
+            compute_financial_summary(None, build_frame(rows, periods), None), "total_debt"
+        )
+        assert debt.current == (41000 + 500 + 60) * M
+
+    def test_debt_current_never_gets_borrowings_added(self) -> None:
+        periods = ["Q3 2026", "Q2 2026", "Q3 2025"]
+        rows: list[Row] = [
+            ("LongTermDebtNoncurrent", "Long-term debt", [41000, 41500, 42000], M),
+            ("DebtCurrent", "Debt, current", [600, 700, 800], M),
+            ("NotesAndLoansPayableCurrent", "Notes payable", [100, 200, 300], M),
+        ]
+        debt = metric(
+            compute_financial_summary(None, build_frame(rows, periods), None), "total_debt"
+        )
+        assert debt.current == (41000 + 600) * M
+
+
+# ---------------------------------------------------------------------------
+# Trend tables anchored to the analyzed period (MET-3)
+# ---------------------------------------------------------------------------
+
+
+class TestPeriodTableAnchoring:
+    def test_quarterly_table_excludes_quarters_after_the_analyzed_one(
+        self, frames: dict[str, pd.DataFrame]
+    ) -> None:
+        summary = run(frames, current_period="Q2 2026")
+        assert summary.raw_period_table.periods == Q_PERIODS[1:]
+        assert raw_rows(summary)["revenue"][0] == 11536 * M
+        assert summary.annual_period_table is not None
+        assert summary.annual_period_table.periods == FY_PERIODS
+        notes = [w for w in summary.warnings if w.code == "period_table_truncated"]
+        assert len(notes) == 1 and notes[0].severity == "info"
+        assert notes[0].message == (
+            "The quarterly trend table (raw_period_table) is anchored to the analyzed period "
+            "(Q2 2026): 1 later quarter (Q3 2026) in the statement data is left out because it "
+            "ended after the analyzed period, so the table shows 7 quarters (Q4 2024 to Q2 2026) "
+            "instead of 8."
+        )
+
+    def test_annual_table_excludes_a_fiscal_year_not_yet_complete(
+        self, frames: dict[str, pd.DataFrame]
+    ) -> None:
+        summary = run(frames, current_period="Q3 2025")
+        assert summary.raw_period_table.periods == Q_PERIODS[4:]
+        assert summary.annual_period_table is not None
+        assert summary.annual_period_table.periods == ["FY 2024", "FY 2023"]
+        assert len(warnings_with(summary, "period_table_truncated", "(FY 2025)")) == 1
+
+    def test_10k_tables_end_at_fiscal_q4(self, frames: dict[str, pd.DataFrame]) -> None:
+        summary = run(frames, period_basis="annual")
+        assert summary.raw_period_table.periods == [
+            "Q4 2025",
+            "Q3 2025",
+            "Q2 2025",
+            "Q1 2025",
+            "Q4 2024",
+        ]
+        assert summary.annual_period_table is not None
+        assert summary.annual_period_table.periods == FY_PERIODS
+        notes = warnings_with(summary, "period_table_truncated", "3 later quarters")
+        assert len(notes) == 1 and "(Q1 2026, Q2 2026, Q3 2026)" in notes[0]
+        older = run(frames, period_basis="annual", current_period="FY 2024")
+        assert older.raw_period_table.periods == ["Q4 2024"]
+        assert older.annual_period_table is not None
+        assert older.annual_period_table.periods == ["FY 2024", "FY 2023"]
+
+    def test_latest_period_tables_are_unchanged_and_not_noted(
+        self, frames: dict[str, pd.DataFrame]
+    ) -> None:
+        summary = run(frames)
+        assert summary.raw_period_table.periods == Q_PERIODS
+        assert "period_table_truncated" not in warning_codes(summary)
+
+    def test_older_columns_fill_the_window_without_a_note(
+        self, frames: dict[str, pd.DataFrame]
+    ) -> None:
+        for key in ("income", "cash_flow"):
+            df = frames[key].copy()
+            df["Q3 2024"] = df["Q4 2024"]
+            frames[key] = df
+        summary = run(frames, current_period="Q2 2026")
+        assert summary.raw_period_table.periods == [*Q_PERIODS[1:], "Q3 2024"]
+        assert "period_table_truncated" not in warning_codes(summary)
+
+    def test_tables_are_newest_first_whatever_the_column_order(
+        self, frames: dict[str, pd.DataFrame]
+    ) -> None:
+        for key in ("income", "cash_flow"):
+            df = frames[key]
+            meta = [c for c in df.columns if c not in Q_PERIODS]
+            frames[key] = df[meta + list(reversed(Q_PERIODS))]
+        assert run(frames).raw_period_table.periods == Q_PERIODS
+
+
+# ---------------------------------------------------------------------------
+# Stock-split discontinuities (FET-3 defensive check)
+# ---------------------------------------------------------------------------
+
+# O'Reilly 15-for-1 split (June 2025): the FY 2024 column still holds the originally filed
+# pre-split EPS and share count; FY 2025 is post-split.
+ORLY_FY_PERIODS = ["FY 2025", "FY 2024", "FY 2023"]
+
+
+def orly_income(eps_2024: float = 40.66, shares_2024: float = 58_705) -> pd.DataFrame:
+    return build_frame(
+        [
+            ("Revenues", "Sales", [17_776, 16_708, 15_812], M),
+            ("NetIncomeLoss", "Net income", [2_538.209, 2_386.680, 2_346.581], M),
+            ("EarningsPerShareDiluted", "Diluted EPS", [2.97, eps_2024, 38.47], 1.0),
+            (
+                "WeightedAverageNumberOfDilutedSharesOutstanding",
+                "Weighted-average diluted shares",
+                [855_919, shares_2024, 60_998],
+                1000.0,
+            ),
+        ],
+        ORLY_FY_PERIODS,
+    )
+
+
+def run_annual(income: pd.DataFrame) -> FinancialSummary:
+    return compute_financial_summary(None, None, None, annual_income=income, period_basis="annual")
+
+
+class TestStockSplitDetection:
+    def test_orly_unadjusted_prior_year_is_not_read_as_dilution(self) -> None:
+        summary = run_annual(orly_income())
+        eps, shares = metric(summary, "eps_diluted"), metric(summary, "diluted_shares")
+        # Values stay visible; only the meaningless deltas are withheld.
+        assert (eps.current, eps.prior_yoy, eps.yoy_delta) == (2.97, 40.66, None)
+        assert (shares.current, shares.prior_yoy, shares.yoy_delta) == (
+            855_919_000,
+            58_705_000,
+            None,
+        )
+        assert "possible stock split" in (eps.note or "")
+        assert metric(summary, "net_income").yoy_delta == r4((2538.209 - 2386.680) / 2386.680 * 100)
+        dilution = flag(summary, "share_dilution")
+        assert (dilution.status, dilution.severity, dilution.observed) == (
+            "insufficient_data",
+            "info",
+            None,
+        )
+        assert "looks like a stock split" in dilution.detail and "14.58x" in dilution.detail
+        splits = [w for w in summary.warnings if w.code == "possible_stock_split"]
+        assert len(splits) == 1 and splits[0].severity == "warning"
+        assert splits[0].message.startswith(
+            "Possible stock split between FY 2024 and FY 2025: diluted weighted-average shares "
+            "went from 58,705,000 to 855,919,000 (14.58x) while diluted EPS went from $40.66 to "
+            "$2.97."
+        )
+        assert "share-dilution flag is not evaluated" in splits[0].message
+        assert "really changed by +1,358%" in splits[0].message
+
+    def test_restated_prior_year_compares_normally(self) -> None:
+        # The analyzed 10-K's own comparatives: FY 2024 restated to $2.71 on 880,572k shares.
+        # FY 2023 is still unadjusted, which only the annual trend table shows.
+        summary = run_annual(orly_income(eps_2024=2.71, shares_2024=880_572))
+        assert metric(summary, "eps_diluted").yoy_delta == r4((2.97 - 2.71) / 2.71 * 100)
+        assert metric(summary, "diluted_shares").yoy_delta == r4(
+            (855_919 - 880_572) / 880_572 * 100
+        )
+        assert flag(summary, "share_dilution").status == "clear"
+        splits = [w.message for w in summary.warnings if w.code == "possible_stock_split"]
+        assert len(splits) == 1 and splits[0].startswith(
+            "Possible stock split between FY 2023 and FY 2024"
+        )
+        assert "not computed" not in splits[0]
+
+    def test_genuine_accretive_issuance_still_triggers_dilution(self) -> None:
+        income = build_frame(
+            [
+                ("NetIncomeLoss", "Net income", [1700, 1000, 950], M),
+                ("EarningsPerShareDiluted", "Diluted EPS", [1.06, 1.00, 0.95], 1.0),
+                (
+                    "WeightedAverageNumberOfDilutedSharesOutstanding",
+                    "Diluted shares",
+                    [1600, 1000, 1000],
+                    M,
+                ),
+            ],
+            ORLY_FY_PERIODS,
+        )
+        summary = run_annual(income)
+        dilution = flag(summary, "share_dilution")
+        assert (dilution.status, dilution.severity, dilution.observed) == (
+            "triggered",
+            "critical",
+            60.0,
+        )
+        assert metric(summary, "diluted_shares").yoy_delta == 60.0
+        assert "possible_stock_split" not in warning_codes(summary)
+
+    def test_reverse_split_with_losses(self) -> None:
+        income = build_frame(
+            [
+                ("NetIncomeLoss", "Net loss", [-10.5, -9.8, -12.0], M),
+                ("EarningsPerShareDiluted", "Diluted EPS", [-2.10, -0.20, -0.25], 1.0),
+                (
+                    "WeightedAverageNumberOfDilutedSharesOutstanding",
+                    "Diluted shares",
+                    [5.0, 49.0, 48.0],
+                    M,
+                ),
+            ],
+            ORLY_FY_PERIODS,
+        )
+        summary = run_annual(income)
+        assert metric(summary, "eps_diluted").yoy_delta is None
+        assert flag(summary, "share_dilution").status == "insufficient_data"
+        assert warnings_with(summary, "possible_stock_split", "(1/9.80x)")
+
+    def test_ipo_year_sign_change_is_not_a_split(self) -> None:
+        # Circle-like IPO: preferred converts, EPS flips from loss to profit.
+        income = build_frame(
+            [
+                ("NetIncomeLoss", "Net income", [171, -482, 65], M),
+                ("EarningsPerShareDiluted", "Diluted EPS", [0.64, -4.48, 0.0], 1.0),
+                (
+                    "WeightedAverageNumberOfDilutedSharesOutstanding",
+                    "Diluted shares",
+                    [266.682, 107.514, 75.65],
+                    M,
+                ),
+            ],
+            ["Q3 2025", "Q2 2025", "Q1 2025"],
+        )
+        summary = compute_financial_summary(income, None, None)
+        assert "possible_stock_split" not in warning_codes(summary)
+        assert metric(summary, "diluted_shares").qoq_delta == r4(
+            (266.682 - 107.514) / 107.514 * 100
+        )
+
+    def test_large_ratio_without_eps_evidence(self) -> None:
+        # Tesla-like 5-for-1: the loss year's EPS cannot confirm the basis change.
+        income = build_frame(
+            [
+                ("NetIncomeLoss", "Net income", [721, -862, -976], M),
+                ("EarningsPerShareDiluted", "Diluted EPS", [0.64, -4.92, -5.72], 1.0),
+                (
+                    "WeightedAverageNumberOfDilutedSharesOutstanding",
+                    "Diluted shares",
+                    [1083, 177, 171],
+                    M,
+                ),
+            ],
+            ORLY_FY_PERIODS,
+        )
+        summary = run_annual(income)
+        assert metric(summary, "diluted_shares").yoy_delta is None
+        assert flag(summary, "share_dilution").status == "insufficient_data"
+        assert warnings_with(summary, "possible_stock_split", "(6.12x)")
+
+    def test_quarterly_split_suppresses_only_the_affected_comparison(
+        self, frames: dict[str, pd.DataFrame]
+    ) -> None:
+        # A 2-for-1 split restated Q3 2025 but the Q2 2026 column was not restated.
+        set_value(
+            frames["income"],
+            "WeightedAverageNumberOfDilutedSharesOutstanding",
+            "Q2 2026",
+            829.5 * M,
+        )
+        set_value(frames["income"], "EarningsPerShareDiluted", "Q2 2026", 2.76)
+        summary = run(frames)
+        eps, shares = metric(summary, "eps_diluted"), metric(summary, "diluted_shares")
+        assert eps.qoq_delta is None and shares.qoq_delta is None
+        assert eps.yoy_delta == r4((1.46 - 0.75) / 0.75 * 100)
+        assert flag(summary, "share_dilution").status == "clear"
+        messages = warnings_with(summary, "possible_stock_split", "between Q2 2026 and Q3 2026")
+        assert len(messages) == 1
+        assert "The QoQ changes in diluted EPS and diluted shares are not computed." in messages[0]
+        assert "share-dilution flag" not in messages[0]
+
+    def test_trend_table_discontinuity_is_warned(self, frames: dict[str, pd.DataFrame]) -> None:
+        # NVIDIA-like: the oldest fiscal year still holds pre-split (10-for-1) figures.
+        set_value(frames["annual_income"], "EarningsPerShareDiluted", "FY 2023", 5.30)
+        set_value(
+            frames["annual_income"],
+            "WeightedAverageNumberOfDilutedSharesOutstanding",
+            "FY 2023",
+            162.5 * M,
+        )
+        summary = run(frames)
+        messages = warnings_with(summary, "possible_stock_split", "between FY 2023 and FY 2024")
+        assert len(messages) == 1
+        assert "not computed" not in messages[0]
+        assert flag(summary, "share_dilution").status == "clear"
+
+    def test_split_ratio_helper(self) -> None:
+        split = metrics._split_ratio
+        assert split(855_919, 58_705, 2.97, 40.66) == pytest.approx(14.58, abs=0.01)
+        assert split(2000, 1000, 1.0, 1.9) == 2.0
+        assert split(1500, 1000, 0.5, 0.8) == 1.5
+        assert split(1500, 1000, 0.9, 0.8) is None  # EPS rose: accretive issuance
+        assert split(1700, 1000, 0.5, 0.8) is None  # 1.7x is no split factor
+        assert split(1300, 1000, 0.5, 0.8) is None  # below the minimum ratio
+        assert split(2480, 1000, 0.6, -4.0) is None  # sign change, ratio < 2.75
+        assert split(5000, 1000, None, 1.0) == 5.0  # no EPS evidence, large ratio
+        assert split(None, 1000, 1.0, 1.0) is None
+
+
+# ---------------------------------------------------------------------------
+# Plain-English warnings and the severity policy (RPT-4)
+# ---------------------------------------------------------------------------
+
+
+class TestWarningMessages:
+    def test_missing_diluted_eps_message(self, frames: dict[str, pd.DataFrame]) -> None:
+        frames["income"] = frames["income"].drop(index="EarningsPerShareDiluted")
+        summary = run(frames)
+        messages = [w.message for w in summary.warnings if w.code == "missing_line_item"]
+        assert any(
+            m.startswith("Diluted EPS not found in the quarterly income statement")
+            for m in messages
+        )
+        assert not any("Diluted eps" in m for m in messages)
+
+    @pytest.mark.parametrize(
+        "mutate",
+        [
+            lambda f: f.pop("cash_flow"),
+            lambda f: f.update(income=f["income"].drop(index="EarningsPerShareDiluted")),
+            lambda f: set_value(
+                f["income"], "RevenueFromContractWithCustomerExcludingAssessedTax", "Q3 2026", 0.0
+            ),
+            lambda f: set_value(f["balance_sheet"], "LiabilitiesCurrent", "Q3 2026", 0.0),
+            lambda f: set_value(f["annual_balance_sheet"], "ShortTermInvestments", "FY 2025", NAN),
+        ],
+    )
+    def test_no_python_isms_in_messages(
+        self, frames: dict[str, pd.DataFrame], mutate: object
+    ) -> None:
+        mutate(frames)  # type: ignore[operator]
+        summaries = [
+            run(frames),
+            run(frames, current_period="Q1 2026"),
+            run(frames, current_period="Q4 2026"),
+            run(frames, period_basis="annual"),
+            compute_financial_summary(None, None, None),
+        ]
+        python_isms = re.compile(r"\b(None|nan|NaN|inf|Traceback)\b|_Resolved|\.capitalize")
+        for summary in summaries:
+            for w in summary.warnings:
+                assert not python_isms.search(w.message), (w.code, w.message)
+                assert "Diluted eps" not in w.message
+            for f in summary.quality_flags:
+                assert not python_isms.search(f.detail), f.detail
+
+    def test_requested_period_is_quoted_plainly(self, frames: dict[str, pd.DataFrame]) -> None:
+        summary = run(frames, current_period="Q4 2026")
+        assert warnings_with(summary, "period_not_found", "Requested current period 'Q4 2026'")
+
+    def test_severity_policy(self, frames: dict[str, pd.DataFrame]) -> None:
+        frames["income"] = frames["income"].drop(index="OperatingIncomeLoss")
+        set_value(frames["balance_sheet"], "LongTermDebtCurrent", "Q1 2025", NAN)
+        set_value(frames["balance_sheet"], "ShortTermBorrowings", "Q1 2025", NAN)
+        set_value(frames["balance_sheet"], "LiabilitiesCurrent", "Q1 2026", 0.0)
+        summary = run(frames, current_period="Q1 2026")
+        severities = {w.code: w.severity for w in summary.warnings}
+        assert severities == {
+            "period_table_truncated": "info",
+            "missing_line_item": "warning",
+            "q4_per_share_derived": "info",
+            "inconsistent_composition": "warning",
+            "not_meaningful": "warning",
+        }
+        missing = compute_financial_summary(None, None, None, current_period="Q9 2026")
+        assert {w.severity for w in missing.warnings} == {"warning"}
+
+
+# ---------------------------------------------------------------------------
+# CONCEPT_CANDIDATES (fetcher back-fill contract)
+# ---------------------------------------------------------------------------
+
+
+def _all_item_specs() -> list[metrics._ItemSpec]:
+    return [v for v in vars(metrics).values() if isinstance(v, metrics._ItemSpec)]
+
+
+class TestConceptCandidates:
+    def test_shape_and_determinism(self) -> None:
+        candidates = metrics.CONCEPT_CANDIDATES
+        assert list(candidates) == ["income", "balance_sheet", "cash_flow"]
+        for kind, concepts in candidates.items():
+            assert isinstance(concepts, tuple) and concepts, kind
+            assert len(concepts) == len(set(concepts)), kind
+            assert all(isinstance(c, str) and c and ":" not in c for c in concepts), kind
+        assert candidates["income"][0] == "Revenues"
+        assert candidates["balance_sheet"][0] == "CashCashEquivalentsAndShortTermInvestments"
+        assert candidates["cash_flow"][0] == "NetCashProvidedByUsedInOperatingActivities"
+
+    def test_every_internal_candidate_is_listed(self) -> None:
+        listed = {c for concepts in metrics.CONCEPT_CANDIDATES.values() for c in concepts}
+        specs = _all_item_specs()
+        assert len(specs) >= 20
+        for spec in specs:
+            missing = set(spec.concepts) - listed
+            assert not missing, (spec.name, missing)
+
+    def test_lookups_use_only_concepts_listed_for_that_statement(
+        self, frames: dict[str, pd.DataFrame], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        kind_of = {
+            "quarterly income statement": "income",
+            "annual income statement": "income",
+            "quarterly balance sheet": "balance_sheet",
+            "annual balance sheet": "balance_sheet",
+            "quarterly cash flow statement": "cash_flow",
+            "annual cash flow statement": "cash_flow",
+        }
+        seen: set[tuple[str, str]] = set()
+        original = metrics._Statement.find
+
+        def recording_find(
+            self: metrics._Statement, spec: metrics._ItemSpec, period: str
+        ) -> metrics._Resolved:
+            seen.add((kind_of[self.name], spec.name))
+            for concept in spec.concepts:
+                assert concept in metrics.CONCEPT_CANDIDATES[kind_of[self.name]], (
+                    self.name,
+                    concept,
+                )
+            return original(self, spec, period)
+
+        monkeypatch.setattr(metrics._Statement, "find", recording_find)
+        # Exercise every path: totals vs components, Q4 derivation, annual basis.
+        frames["balance_sheet"] = frames["balance_sheet"].drop(index="ShortTermInvestments")
+        frames["income"] = frames["income"].drop(index="GrossProfit")
+        run(frames, current_period="Q1 2026")
+        run(frames, period_basis="annual")
+        looked_up = {name for _, name in seen}
+        assert {spec.name for spec in _all_item_specs()} <= looked_up | {
+            "long-term debt"  # two specs share this display name
+        }
+
+    @pytest.mark.parametrize(
+        ("kind", "concept"),
+        [
+            ("income", "Revenues"),
+            ("income", "RevenuesNetOfInterestExpense"),
+            ("income", "RevenueFromContractWithCustomerExcludingAssessedTax"),
+            ("income", "EarningsPerShareDiluted"),
+            ("income", "WeightedAverageNumberOfDilutedSharesOutstanding"),
+            ("income", "NetIncomeLossAvailableToCommonStockholdersDiluted"),
+            ("income", "AllocatedShareBasedCompensationExpense"),
+            ("cash_flow", "PaymentsToAcquirePropertyPlantAndEquipment"),
+            ("cash_flow", "PaymentsToAcquireProductiveAssets"),
+            ("cash_flow", "NetCashProvidedByUsedInOperatingActivities"),
+            ("cash_flow", "ShareBasedCompensation"),
+            ("cash_flow", "PaymentsOfDividends"),
+            ("cash_flow", "PaymentsForRepurchaseOfCommonStock"),
+            ("balance_sheet", "CashAndCashEquivalentsAtCarryingValue"),
+            ("balance_sheet", "ShortTermInvestments"),
+            ("balance_sheet", "DebtSecuritiesCurrent"),
+            ("balance_sheet", "MarketableSecuritiesCurrent"),
+            ("balance_sheet", "AvailableForSaleSecuritiesDebtSecuritiesCurrent"),
+            ("balance_sheet", "CommercialPaper"),
+            ("balance_sheet", "NotesAndLoansPayable"),
+            ("balance_sheet", "ShortTermBorrowings"),
+            ("balance_sheet", "DebtCurrent"),
+            ("balance_sheet", "LongTermDebt"),
+            ("balance_sheet", "LongTermDebtNoncurrent"),
+            ("balance_sheet", "LongTermDebtCurrent"),
+            ("balance_sheet", "AccountsReceivableNetCurrent"),
+            ("balance_sheet", "InventoryNet"),
+            ("balance_sheet", "AssetsCurrent"),
+            ("balance_sheet", "LiabilitiesCurrent"),
+        ],
+    )
+    def test_required_concepts(self, kind: str, concept: str) -> None:
+        assert concept in metrics.CONCEPT_CANDIDATES[kind]
+
+    def test_equity_securities_are_not_candidates(self) -> None:
+        assert "EquitySecuritiesFvNi" not in metrics.CONCEPT_CANDIDATES["balance_sheet"]

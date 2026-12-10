@@ -10,9 +10,13 @@ Commands::
 
 Global options: ``--version`` and ``--debug`` (full tracebacks + debug logging).
 
-Exit codes: 0 success, 1 fetch/unexpected error, 2 usage or SEC identity error, 130 when
-interrupted. All numbers shown are formatted with ``report_scaffold.format_value`` /
-``format_delta`` from values already in the bundle; the CLI computes nothing itself.
+Exit codes: 0 success, 1 fetch/unexpected error or a filled memo that no longer matches the
+rebuilt bundle, 2 usage, invalid input or SEC identity error, 130 when interrupted.
+
+After its summary table, ``build`` prints two plain, never-wrapped lines ``Bundle: <path>`` and
+``Memo: <path>`` (for scripts and the skill), then the next step. All numbers shown are
+formatted with ``report_scaffold.format_value`` / ``format_delta`` from values already in the
+bundle; the CLI computes nothing itself.
 """
 
 from __future__ import annotations
@@ -35,12 +39,14 @@ from earnings_analyzer import diff_engine, fetcher, pipeline, report_scaffold
 from earnings_analyzer.diff_engine import DEFAULT_MAX_DIFFS, Radar
 from earnings_analyzer.models import (
     AnalysisBundle,
+    AnalysisWarning,
     FetchResult,
     FilingDiffResult,
     FilingRef,
     FormChoice,
     ReportArtifacts,
     StatementTable,
+    fs_safe_component,
 )
 from earnings_analyzer.report_scaffold import format_delta, format_value
 
@@ -176,6 +182,37 @@ def _identity_message(exc: BaseException) -> str:
     return message
 
 
+#: Changed generated lines listed in the stale-memo panel.
+STALE_LINES_SHOWN = 8
+
+
+def _stale_memo_message(exc: report_scaffold.StaleMemoError) -> str:
+    """Panel text for ``StaleMemoError``: what differs and the two ways forward."""
+    shown = [
+        line if len(line) <= 160 else line[:159] + "…"
+        for line in exc.changed_lines[:STALE_LINES_SHOWN]
+    ]
+    more = len(exc.changed_lines) - len(shown)
+    lines = [
+        f"{exc.memo_path} already contains Claude's analysis, but the tables and figures it "
+        "was written from no longer match this build (for example after --max-diffs, "
+        "--keywords-file, --refresh or a tool upgrade). Nothing was written; the memo and its "
+        "bundle are unchanged.",
+        "",
+        "Lines this build generates that the memo does not contain:",
+        *(f"  {line}" for line in shown),
+    ]
+    if more > 0:
+        lines.append(f"  ... and {more} more")
+    lines += [
+        "",
+        "Choose one:",
+        "  1. Re-run with --force to regenerate the memo (this discards the analysis).",
+        "  2. Move or rename the memo, then re-run build to get a fresh memo.",
+    ]
+    return "\n".join(lines)
+
+
 @contextlib.contextmanager
 def _friendly_errors(debug: bool) -> Iterator[None]:
     """Map expected failures to friendly panels and stable exit codes."""
@@ -196,6 +233,30 @@ def _friendly_errors(debug: bool) -> Iterator[None]:
         if debug:
             err.print_exception()
         raise typer.Exit(EXIT_USAGE) from None
+    except fetcher.InputError as exc:
+        err.print(
+            Panel(
+                Text(reflow(str(exc))),
+                title="Invalid input",
+                title_align="left",
+                border_style="red",
+            )
+        )
+        if debug:
+            err.print_exception()
+        raise typer.Exit(EXIT_USAGE) from None
+    except report_scaffold.StaleMemoError as exc:
+        err.print(
+            Panel(
+                Text(_stale_memo_message(exc)),
+                title="Memo was written from a different bundle",
+                title_align="left",
+                border_style="red",
+            )
+        )
+        if debug:
+            err.print_exception()
+        raise typer.Exit(EXIT_ERROR) from None
     except fetcher.FetchError as exc:
         err.print(
             Panel(
@@ -334,6 +395,33 @@ def _flags_text(bundle: AnalysisBundle) -> str:
     return text
 
 
+def _plural(count: int, word: str) -> str:
+    return f"{count} {word}" if count == 1 else f"{count} {word}s"
+
+
+def _warnings_text(warnings: list[AnalysisWarning]) -> str:
+    """``"2 warnings, 1 note"``: data-quality warnings vs benign ``info`` notes."""
+    notes = sum(1 for w in warnings if w.severity == "info")
+    return f"{_plural(len(warnings) - notes, 'warning')}, {_plural(notes, 'note')}"
+
+
+def _metrics_period_text(bundle: AnalysisBundle) -> Text:
+    """Statement column the metrics use, with QoQ / YoY comparison columns; flagged in yellow
+    when it is not verified to be the current filing's own fiscal period."""
+    fin = bundle.financials
+    label = bundle.metadata.current_filing.fiscal_period_label
+    column = fin.current_period
+    text = Text(column or "n/a")
+    if fin.period_basis == "quarterly":
+        text.append(f" · QoQ vs {fin.prior_qoq_period or 'n/a'}")
+    text.append(f" · YoY vs {fin.prior_yoy_period or 'n/a'}")
+    if column is not None and label is None:
+        text.append(" (unverified: newest statement column, may be an earlier period)", "yellow")
+    elif column is not None and label != column:
+        text.append(f" (differs from the filing's fiscal period {label})", "yellow")
+    return text
+
+
 def _summary_table(title: str) -> Table:
     table = Table(title=title, title_justify="left", show_header=True, header_style="bold")
     table.add_column("Item", style="bold", no_wrap=True)
@@ -342,23 +430,37 @@ def _summary_table(title: str) -> Table:
 
 
 def render_build_summary(
-    bundle: AnalysisBundle, artifacts: ReportArtifacts, *, memo_kept: bool = False
+    bundle: AnalysisBundle, artifacts: ReportArtifacts, *, memo_kept: bool | None = None
 ) -> Table:
-    """Concise Rich table describing one ``build`` run."""
+    """Concise Rich table describing one ``build`` run.
+
+    ``memo_kept`` defaults to ``artifacts.memo_preserved``.
+    """
     meta = bundle.metadata
     annual = meta.period_basis == "annual"
+    kept = artifacts.memo_preserved if memo_kept is None else memo_kept
     table = _summary_table(f"earnings-analyzer build: {meta.ticker}")
     table.add_row("Company", f"{meta.company_name} ({meta.ticker}, CIK {meta.cik})")
     table.add_row("Current filing", _filing_text(meta.current_filing, accession=True))
-    table.add_row(
-        "Prior 10-K" if annual else "Prior 10-Q (sequential)",
-        _filing_text(meta.prior_sequential_filing),
-    )
+    prior = _filing_text(meta.prior_sequential_filing)
+    if report_scaffold.sequential_spans_annual_report(bundle):
+        prior += " · two quarters back (the 10-K in between is not diffed)"
+    table.add_row("Prior 10-K" if annual else "Prior 10-Q (sequential)", prior)
     if not annual:
         table.add_row("Prior-year 10-Q (YoY)", _filing_text(meta.prior_year_filing))
-    table.add_row("8-K earnings release", _filing_text(meta.earnings_release_filing))
-    table.add_row("Transcript", meta.transcript_path or "none")
+    release = _filing_text(meta.earnings_release_filing)
+    if meta.earnings_release_filing is not None:
+        if meta.earnings_release_exhibit:
+            release += f" · {meta.earnings_release_exhibit}"
+        if meta.earnings_release_truncated:
+            release += " · text truncated"
+    table.add_row("8-K earnings release", release)
+    transcript = meta.transcript_path or "none"
+    if meta.transcript_path and meta.transcript_truncated:
+        transcript += " (text truncated)"
+    table.add_row("Transcript", transcript)
     table.add_section()
+    table.add_row("Metrics period", _metrics_period_text(bundle))
     table.add_row("Revenue", _metric_text(bundle, "revenue", qoq=True, yoy=True))
     table.add_row("Gross margin", _metric_text(bundle, "gross_margin", yoy=True))
     table.add_row("Operating margin", _metric_text(bundle, "operating_margin", yoy=True))
@@ -379,11 +481,11 @@ def render_build_summary(
             else "no prior-year 10-Q to compare",
         ),
     )
-    table.add_row("Warnings", f"{len(bundle.warnings)} (see Data Warnings in the memo)")
+    table.add_row("Warnings", f"{_warnings_text(bundle.warnings)} (see Data Warnings in the memo)")
     table.add_section()
     table.add_row("Bundle", str(artifacts.bundle_path))
     memo = str(artifacts.memo_path)
-    if memo_kept:
+    if kept:
         memo += " (kept: already contains Claude's analysis; use --force to regenerate)"
     table.add_row("Memo", memo)
     return table
@@ -461,9 +563,23 @@ def render_fetch_summary(result: FetchResult, cache_dir: Path) -> Table:
         else f"{transcript.path} ({transcript.source}, {len(transcript.text):,} chars)",
     )
     cache_note = " (served from cache)" if result.from_cache else ""
-    table.add_row("Cache", f"{Path(cache_dir) / result.ticker}{cache_note}")
-    table.add_row("Warnings", str(len(result.warnings)))
+    table.add_row("Cache", f"{Path(cache_dir) / fs_safe_component(result.ticker)}{cache_note}")
+    table.add_row("Warnings", _warnings_text(result.warnings))
     return table
+
+
+def _print_warnings(console: Console, warnings: list[AnalysisWarning]) -> None:
+    """Data-quality warnings in yellow, benign notes dimmed."""
+    for warning in warnings:
+        if warning.severity == "info":
+            console.print(Text(f"  - note {warning}", style="dim"))
+        else:
+            console.print(Text(f"  - {warning}", style="yellow"))
+
+
+def _print_plain(console: Console, text: str) -> None:
+    """One plain line, never wrapped or highlighted (stable for scripts and the skill)."""
+    console.print(Text(text), soft_wrap=True, highlight=False)
 
 
 # ---------------------------------------------------------------------------
@@ -518,8 +634,7 @@ def fetch_command(
                 cache_dir=cache_dir,
             )
         console.print(render_fetch_summary(result, cache_dir))
-        for warning in result.warnings:
-            console.print(Text(f"  - {warning}", style="yellow"))
+        _print_warnings(console, result.warnings)
 
 
 @app.command("build")
@@ -579,16 +694,28 @@ def build_command(
             )
         with _status(console, "Computing metrics and narrative diffs..."):
             bundle = pipeline.assemble_bundle(result, max_diffs=max_diffs, radar=radar)
-        planned = report_scaffold.artifact_paths(bundle, out_dir)
-        memo_kept = not force and report_scaffold.memo_has_analysis(planned.memo_path)
         artifacts = report_scaffold.write_artifacts(bundle, out_dir, force=force)
-        console.print(render_build_summary(bundle, artifacts, memo_kept=memo_kept))
-        console.print(
-            Text(
-                "Next: run the analyze-earnings skill in Claude Code to write the qualitative "
-                f"sections of {artifacts.memo_path} from {artifacts.bundle_path.name}."
-            )
+        console.print(render_build_summary(bundle, artifacts))
+        _print_plain(console, f"Bundle: {artifacts.bundle_path}")
+        _print_plain(console, f"Memo: {artifacts.memo_path}")
+        _print_plain(console, _next_step(artifacts))
+
+
+def _next_step(artifacts: ReportArtifacts) -> str:
+    """What to do after ``build``: nothing for a complete kept memo, else run the skill."""
+    if artifacts.memo_preserved:
+        memo_text = artifacts.memo_path.read_text(encoding="utf-8", errors="replace")
+        pending = report_scaffold.find_unfilled_placeholders(memo_text)
+        if not pending:
+            return "Memo already complete; nothing to do."
+        return (
+            "Next: run the analyze-earnings skill in Claude Code to fill the pending sections "
+            f"({', '.join(pending)}) of {artifacts.memo_path.name}."
         )
+    return (
+        "Next: run the analyze-earnings skill in Claude Code to write the qualitative "
+        f"sections of {artifacts.memo_path.name} from {artifacts.bundle_path.name}."
+    )
 
 
 def main() -> None:

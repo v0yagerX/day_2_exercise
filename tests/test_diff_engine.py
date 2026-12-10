@@ -454,7 +454,10 @@ class TestRadar:
             ("One customer accounted for 14% of net revenue.", "customer concentration"),
             ("A small number of customers accounted for most sales.", "customer concentration"),
             ("Customer concentration remains elevated.", "customer concentration"),
-            ("We depend on significant customers.", "customer concentration"),
+            (
+                "We depend on significant customers for most of our net revenue.",
+                "customer concentration",
+            ),
             ("Concentration of our largest customers increased.", "customer concentration"),
             (
                 "Substantial doubt about our ability to continue as a going concern.",
@@ -907,6 +910,10 @@ class TestBuildFilingDiff:
 
         assert result.diff_counts == {"added": 2, "removed": 1, "modified": 2}
         assert result.total_diffs_before_cap == 5 == len(result.diffs)
+        assert result.section_counts == {
+            SECTION_RISK_FACTORS: {"added": 1, "removed": 1, "modified": 1},
+            SECTION_MDNA: {"added": 1, "removed": 0, "modified": 1},
+        }
         assert list(result.topic_counts) == list(DEFAULT_RADAR_TOPICS)
         assert result.topic_counts["investigation"] == 1
         assert result.topic_counts["covenant"] == 1
@@ -922,6 +929,7 @@ class TestBuildFilingDiff:
         capped = build_filing_diff(current, prior, max_diffs=1)
         assert capped.total_diffs_before_cap == full.total_diffs_before_cap == 3
         assert capped.diff_counts == full.diff_counts
+        assert capped.section_counts == full.section_counts
         assert capped.topic_counts == full.topic_counts
         assert capped.diffs == full.diffs[:1]
 
@@ -943,7 +951,9 @@ class TestBuildFilingDiff:
         )
         assert neither.sections_missing == [SECTION_RISK_FACTORS, SECTION_MDNA]
         assert len(neither.warnings) == 2
+        assert {w.severity for w in neither.warnings} == {"warning"}
         assert neither.diff_counts == {"added": 0, "removed": 0, "modified": 0}
+        assert neither.section_counts == {}
         assert set(neither.topic_counts.values()) == {0}
 
     def test_no_prior_filing(self) -> None:
@@ -957,8 +967,10 @@ class TestBuildFilingDiff:
         assert [w.code for w in result.warnings] == ["no_prior_filing"]
         assert result.warnings[0].source == "diff_engine"
         assert result.diff_counts == {"added": 0, "removed": 0, "modified": 0}
+        assert result.section_counts == {}
         assert result.topic_counts == dict.fromkeys(DEFAULT_RADAR_TOPICS, 0)
         assert result.transcript_text == "call text"
+        assert result.warnings[0].severity == "warning"
 
     def test_custom_radar_topic_counts(self) -> None:
         current = _filing_sections({SECTION_RISK_FACTORS: RF_NEW}, accession=CURRENT_ACC)
@@ -979,7 +991,9 @@ class TestBuildFilingDiff:
             _filing_sections({SECTION_RISK_FACTORS: stub}, accession=CURRENT_ACC),
             _filing_sections({SECTION_RISK_FACTORS: many}, accession=PRIOR_ACC),
         )
-        assert "section_size_mismatch" in [w.code for w in result.warnings]
+        (warning,) = [w for w in result.warnings if w.code == "section_size_mismatch"]
+        assert warning.severity == "warning"
+        assert "down-weighted" in warning.message
 
     def test_section_failure_degrades_to_warning(self, monkeypatch) -> None:
         def boom(*args: Any, **kwargs: Any) -> list[ParagraphDiff]:
@@ -992,7 +1006,15 @@ class TestBuildFilingDiff:
         )
         assert result.diffs == []
         assert result.sections_compared == [SECTION_RISK_FACTORS]
-        assert "section_diff_failed" in [w.code for w in result.warnings]
+        assert result.section_counts == {
+            SECTION_RISK_FACTORS: {"added": 0, "removed": 0, "modified": 0}
+        }
+        (warning,) = [w for w in result.warnings if w.code == "section_diff_failed"]
+        assert warning.severity == "warning"
+        # plain English: no exception class names or Python reprs
+        assert "RuntimeError" not in warning.message
+        assert "synthetic failure" not in warning.message
+        assert "Risk Factors" in warning.message
 
     def test_invalid_arguments(self) -> None:
         current = _filing_sections({}, accession=CURRENT_ACC)
@@ -1206,3 +1228,854 @@ class TestExtractSections:
     def test_unsupported_form(self, form: str) -> None:
         with pytest.raises(ValueError, match="10-K/10-Q"):
             extract_sections(FakeTenK(), form)
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 regression tests (review findings DIF-1 .. DIF-11)
+# ---------------------------------------------------------------------------
+
+# Real Risk Factors / MD&A sentences (AMD, MSFT, JPM, KO, AAPL, NVDA filings, 2025-2026).
+LIQUIDITY = (
+    "We believe our cash, cash equivalents and cash flows from operations will be sufficient "
+    "to fund operations and capital expenditures over the next 12 months."
+)
+MSFT_TRADE_PREFIX = (
+    "Trade: Increasing trade laws, policies, sanctions, and other regulatory requirements also "
+    "affect our operations in and outside the U.S. relating to trade and investment. Economic "
+    "sanctions in the U.S., the EU, and other countries could prohibit business with "
+    "restricted entities or countries. U.S. export controls restrict Microsoft from offering "
+    "many of its products and services to, or making investments in, certain entities in "
+    "specified countries. Increased geopolitical instabilities and changing U.S. "
+    "Administration priorities create an unpredictable trade landscape. "
+)
+MSFT_TRADE_SUFFIX = (
+    " The volatility of U.S. tariffs has triggered economic uncertainty and could impact cloud "
+    "and devices supply chain cost competitiveness. The potential replacement of the rescinded "
+    "AI Diffusion Rule, expanded export license conditions, and other potential AI-related "
+    "rulemakings could adversely affect Microsoft's business, strategy, and operations."
+)
+MSFT_TARIFF_OLD = (
+    MSFT_TRADE_PREFIX
+    + (
+        "U.S. tariff, shifting AI export controls policies, and disagreements among governments "
+        "on sanctions policies toward third countries, could increase operational costs, create "
+        "uncertainty in the continuity of our products, and accelerate sovereignty initiatives "
+        "among international partners and customers."
+    )
+    + MSFT_TRADE_SUFFIX
+)
+MSFT_TARIFF_NEW = (
+    MSFT_TRADE_PREFIX
+    + (
+        "U.S. tariffs, shifting AI export controls policies, and disagreements among governments "
+        "on sanctions policies toward third countries, has and may continue to increase "
+        "operational costs, create uncertainty in the continuity of our products, and accelerate "
+        "sovereignty initiatives among international partners and customers."
+    )
+    + MSFT_TRADE_SUFFIX
+)
+MSFT_PORTFOLIO_SENTENCE = (
+    "A significant part of our investment portfolio comprises U.S. government securities."
+)
+MSFT_INVESTMENTS = (
+    "Our investment portfolio is subject to general credit, liquidity, market, and interest "
+    "rate risks, which may be exacerbated by market downturns or events that affect global "
+    "financial markets. {portfolio}If global financial markets decline for long periods, or if "
+    "there is a downgrade of the U.S. government credit rating due to an actual or threatened "
+    "default on government debt, our investment portfolio may be adversely affected and we "
+    "could determine that more of our investments have experienced a decline in fair value, "
+    "requiring impairment charges that could adversely affect our consolidated financial "
+    "statements."
+)
+LONG_RF_SENTENCES = (
+    "The semiconductor industry is intensely competitive, and our competitors have longer "
+    "operating histories, greater brand recognition and substantially greater financial, "
+    "technical, marketing and distribution resources than we do.",
+    "We may not be able to anticipate shifts in customer demand, and our competitors may "
+    "introduce products that offer better performance, lower power consumption or lower "
+    "prices than our products.",
+    "Our customers frequently qualify our products over long periods, and a design win does "
+    "not guarantee that a customer will purchase our products in volume or at all.",
+    "Industry consolidation has increased the bargaining power of some of our customers and "
+    "suppliers, which may result in lower average selling prices or less favorable terms.",
+    "Our ability to compete depends on timely access to leading-edge process technologies, "
+    "advanced packaging capacity and high-bandwidth memory supplied by third parties.",
+    "If our third-party foundries prioritize other customers, increase prices or experience "
+    "manufacturing problems, we could face supply shortages and higher costs.",
+    "Natural disasters, pandemics, power outages and geopolitical conflicts in the regions "
+    "where our suppliers operate could disrupt the production and delivery of our products.",
+    "We hold substantial inventory in anticipation of demand, and if demand does not "
+    "materialize we may be required to record inventory write-downs.",
+    "Our operating results fluctuate from quarter to quarter because of seasonal demand, the "
+    "timing of product introductions and the mix of products we sell.",
+    "Changes in the macroeconomic environment, including higher interest rates and currency "
+    "volatility, could reduce enterprise and consumer spending on our products.",
+    "We rely on a limited number of distributors and original equipment manufacturers, and the "
+    "loss of any of them could reduce our revenue and harm our reputation.",
+    "Protecting our intellectual property is costly, and third parties may claim that our "
+    "products infringe their patents, which could require us to pay substantial damages.",
+    "We are subject to complex export regulations, and changes in those regulations could "
+    "prevent us from shipping certain products to customers in some countries.",
+    "Cyberattacks on our systems or those of our suppliers could disrupt our operations, "
+    "expose confidential information and result in regulatory penalties.",
+    "We depend on key personnel, and competition for engineers with expertise in artificial "
+    "intelligence and advanced chip design is intense.",
+)
+LONG_RF = " ".join(LONG_RF_SENTENCES * 3)
+SUBPOENA = (
+    "In October 2026, we received a subpoena from the SEC requesting documents related to "
+    "our revenue recognition practices for certain distributor arrangements."
+)
+
+
+def _modified(diffs: list[ParagraphDiff]) -> ParagraphDiff:
+    assert [d.change_type for d in diffs] == ["modified"], diffs
+    return diffs[0]
+
+
+class TestMaterialSmallEdits:
+    """DIF-1: edits above MODIFIED_MAX_SIMILARITY are dropped only when trivial."""
+
+    def test_negation_flip_is_kept(self) -> None:
+        new = LIQUIDITY.replace("will be sufficient", "will not be sufficient")
+        assert similarity(LIQUIDITY, new) > MODIFIED_MAX_SIMILARITY
+        diff = _modified(diff_section(SECTION_MDNA, LIQUIDITY, new))
+        assert diff.old_text == LIQUIDITY
+        assert diff.new_text == new
+        assert "capex" in diff.flagged_topics
+
+    @pytest.mark.parametrize(
+        ("old", "new"),
+        [
+            (
+                "Management concluded that our internal control over financial reporting was "
+                "effective as of September 26, 2026.",
+                "Management concluded that our internal control over financial reporting was "
+                "not effective as of September 26, 2026.",
+            ),
+            (
+                "We do not expect the outcome of these proceedings to have a material adverse "
+                "effect on our financial position or results of operations.",
+                "We expect the outcome of these proceedings to have a material adverse effect "
+                "on our financial position or results of operations.",
+            ),
+            (
+                "For the fourth quarter of 2026, we currently expect gross margin to increase "
+                "compared to the third quarter, primarily driven by a richer mix of data center "
+                "products, including AMD Instinct accelerators and EPYC server processors.",
+                "For the fourth quarter of 2026, we currently expect gross margin to decrease "
+                "compared to the third quarter, primarily driven by a richer mix of data center "
+                "products, including AMD Instinct accelerators and EPYC server processors.",
+            ),
+        ],
+    )
+    def test_flips_are_kept(self, old: str, new: str) -> None:
+        assert similarity(old, new) > MODIFIED_MAX_SIMILARITY
+        diff = _modified(diff_section(SECTION_MDNA, old, new))
+        assert (diff.old_text, diff.new_text) == (old, new)
+
+    def test_realized_risk_language_kept_as_changed_sentence(self) -> None:
+        # MSFT 10-Q 2026-04-29 -> 2026-10-28: a hypothetical risk is now described as realized
+        assert similarity(MSFT_TARIFF_OLD, MSFT_TARIFF_NEW) > MODIFIED_MAX_SIMILARITY
+        diff = _modified(diff_section(SECTION_RISK_FACTORS, MSFT_TARIFF_OLD, MSFT_TARIFF_NEW))
+        assert diff.old_text is not None and diff.new_text is not None
+        assert diff.old_text.startswith("U.S. tariff, shifting AI export controls")
+        assert diff.new_text.startswith("U.S. tariffs, shifting AI export controls")
+        assert "has and may continue to increase" in diff.new_text
+        assert "Trade: Increasing" not in diff.new_text  # only the changed sentence
+        assert "tariff" in diff.flagged_topics
+        # a modality flip counts as a full change, not a 0.99-similarity tweak
+        flat = materiality_score(
+            "modified",
+            SECTION_RISK_FACTORS,
+            similarity_score=diff.similarity_score,
+            topics=diff.flagged_topics,
+            word_count=len(diff.new_text.split()),
+        )
+        assert diff.materiality_score > flat
+
+    def test_appended_sentence_in_very_long_paragraph(self) -> None:
+        new = f"{LONG_RF} {SUBPOENA}"
+        assert len(LONG_RF.split()) >= 600
+        assert similarity(LONG_RF, new) > MODIFIED_MAX_SIMILARITY
+        diff = _modified(diff_section(SECTION_RISK_FACTORS, LONG_RF, new))
+        assert diff.new_text is not None and SUBPOENA in diff.new_text
+        assert diff.truncated is False  # the sentence is not clipped away
+        assert diff.old_text == LONG_RF_SENTENCES[-1]  # one sentence of context
+        assert diff.new_text == f"{LONG_RF_SENTENCES[-1]} {SUBPOENA}"
+        assert "investigation" in diff.flagged_topics
+        assert diff.similarity_score < MODIFIED_MAX_SIMILARITY
+
+    def test_deleted_sentence_is_kept(self) -> None:
+        old = MSFT_INVESTMENTS.format(portfolio=MSFT_PORTFOLIO_SENTENCE + " ")
+        new = MSFT_INVESTMENTS.format(portfolio="")
+        assert similarity(old, new) > MODIFIED_MAX_SIMILARITY
+        diff = _modified(diff_section(SECTION_RISK_FACTORS, old, new))
+        assert diff.old_text is not None and MSFT_PORTFOLIO_SENTENCE in diff.old_text
+        assert diff.new_text is not None and MSFT_PORTFOLIO_SENTENCE not in diff.new_text
+
+    @pytest.mark.parametrize(
+        ("old", "new"),
+        [
+            # date roll-over (masked)
+            (
+                "As of June 27, 2026, we had $5.9 billion of cash, cash equivalents and "
+                "short-term investments, and we were in compliance with all covenants.",
+                "As of September 26, 2026, we had $5.9 billion of cash, cash equivalents and "
+                "short-term investments, and we were in compliance with all covenants.",
+            ),
+            # plural only
+            (MSFT_TARIFF_OLD, MSFT_TARIFF_OLD.replace("U.S. tariff,", "U.S. tariffs,")),
+            # smart quotes and a typo
+            (
+                LONG_RF,
+                LONG_RF.replace("our competitors have", "our competitiors have").replace(
+                    "Protecting our", "Protecting “our”"
+                ),
+            ),
+            # synonym swap inside the hypothetical modal class
+            (EXPORT_OLD, EXPORT_TRIVIAL),
+            # conditional inversion
+            (
+                "Should additional taxes be assessed as a result of an audit, assessment or "
+                "litigation, there could be a material adverse effect on our cash, tax "
+                "provisions and results of operations in the period or periods for which that "
+                "determination is made.",
+                "If any additional taxes are assessed as a result of an audit, assessment or "
+                "litigation, there could be a material adverse effect on our cash, tax "
+                "provisions and results of operations in the period or periods for which that "
+                "determination is made.",
+            ),
+            # "including, but not limited to" negates nothing
+            (
+                "Ability of the Firm to deal effectively with an economic slowdown or other "
+                "economic or market disruption, including, but not limited to, in the interest "
+                "rate environment and the availability of liquidity to the Firm and its "
+                "clients.",
+                "Ability of the Firm to deal effectively with an economic slowdown or other "
+                "economic or market disruption, including in the interest rate environment and "
+                "the availability of liquidity to the Firm and its clients.",
+            ),
+        ],
+    )
+    def test_trivial_edits_are_still_dropped(self, old: str, new: str) -> None:
+        key = de._comparison_key  # the engine compares date-masked keys
+        assert similarity(key(old), key(new)) > MODIFIED_MAX_SIMILARITY
+        assert diff_section(SECTION_RISK_FACTORS, old, new) == []
+
+    def test_guidance_figure_change_kept_even_when_tiny(self) -> None:
+        old = (
+            "The Firm provided the following outlook information on October 13, 2026 in "
+            "connection with announcing its results for the quarter ended September 30, 2026. "
+            "Management expects net interest income to be approximately $105.5 billion and "
+            "net interest income excluding Markets to be approximately $96.5 billion, market "
+            "dependent, reflecting the current forward curve, continued deposit growth and "
+            "modest loan growth across the Consumer & Community Banking and Commercial & "
+            "Investment Bank segments over the remainder of the year."
+        )
+        new = old.replace("$105.5 billion", "$106.2 billion")
+        assert similarity(old, new) > MODIFIED_MAX_SIMILARITY
+        diff = _modified(diff_section(SECTION_MDNA, old, new))
+        assert diff.new_text is not None and "$106.2 billion" in diff.new_text
+        assert "guidance" in diff.flagged_topics
+
+    def test_year_roll_forward_in_outlook_sentence_is_trivial(self) -> None:
+        old = (
+            "JPMorganChase's outlook for the fourth quarter and full year 2025 should be viewed "
+            "against the backdrop of the global and U.S. economies, financial markets activity, "
+            "the geopolitical environment, the competitive environment, client and customer "
+            "activity levels, and regulatory and legislative developments in the U.S. and other "
+            "countries where the Firm does business."
+        )
+        assert diff_section(SECTION_MDNA, old, old.replace("2025", "2026")) == []
+
+    def test_semantic_flip_raises_materiality(self) -> None:
+        kwargs = {"similarity_score": 0.97, "topics": ["liquidity"], "word_count": 30}
+        plain = materiality_score("modified", SECTION_MDNA, **kwargs)
+        flipped = materiality_score("modified", SECTION_MDNA, semantic_flip=True, **kwargs)
+        added = materiality_score(
+            "added", SECTION_MDNA, similarity_score=0.0, topics=["liquidity"], word_count=30
+        )
+        assert flipped > plain
+        assert flipped == pytest.approx(added * CHANGE_TYPE_MODIFIED_RATIO, abs=1e-4)
+
+
+CHANGE_TYPE_MODIFIED_RATIO = (de.CHANGE_TYPE_WEIGHTS["modified"] + 0.5) / (
+    de.CHANGE_TYPE_WEIGHTS["added"] + 0.5
+)
+
+# JPM 10-Q 2026-08-06 -> 2026-11-03 (outlook bullets) and the ASU sentence that used to rank #1
+JPM_NII_OLD = (
+    "Management expects net interest income to be approximately $105.5 billion and net "
+    "interest income excluding Markets to be approximately $96.5 billion, market dependent."
+)
+JPM_NII_NEW = (
+    "Management expects net interest income to be approximately $106.2 billion and net "
+    "interest income excluding Markets to be approximately $97.2 billion, market dependent."
+)
+JPM_ASU = (
+    "The Firm does not expect the new guidance to have a material impact on the Consolidated "
+    "Financial Statements, and is evaluating the planned date of adoption."
+)
+
+
+class TestGuidanceRadarAndRanking:
+    """DIF-2 (company guidance recall + ranking) and DIF-4 (precision)."""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            JPM_NII_NEW,
+            "Management expects adjusted expense to be approximately $108.6 billion, market "
+            "dependent.",
+            "Management expects the net charge-off rate in Card Services to be approximately 3.2%.",
+            "For fiscal 2026, our guidance for capital expenditures is approximately $2.5 billion.",
+            "In 2026, we expect our net periodic pension cost to be approximately $87 million.",
+            "We raised our full-year guidance.",
+        ],
+    )
+    def test_company_guidance_is_tagged(self, text: str) -> None:
+        assert "guidance" in tag_topics(text)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "The Firm provided the following outlook information on October 13, 2026 in "
+            "connection with announcing its results for the quarter ended September 30, 2026:",
+            "JPMorganChase's outlook for the fourth quarter and full year 2026 should be viewed "
+            "against the backdrop of the global and U.S. economies.",
+            "Our outlook for the fourth quarter is cautious.",
+        ],
+    )
+    def test_company_outlook_is_tagged(self, text: str) -> None:
+        assert "outlook" in tag_topics(text)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            JPM_ASU,
+            "Intangibles - Goodwill and Other - Internal-Use Software: Targeted Improvements to "
+            "the Accounting for Internal-Use Software •Amends the cost capitalization "
+            "guidance by removing all references to software development project stages to "
+            "better align with current software development methods.",
+            "The guidance may be applied on a prospective, modified, or retrospective "
+            "transition basis.",
+            "Many countries have implemented legislation and other guidance to align their "
+            "international tax rules with the Organization for Economic Co-operation and "
+            "Development's (OECD) Base Erosion and Profit Shifting recommendations.",
+            "We accounted for the Pensando and Silo AI acquisitions using the acquisition "
+            "method of accounting under the provisions of ASC 805, Business Combinations, with "
+            "AMD representing the accounting acquirer under this guidance.",
+            "In addition, the Firm's policy is generally to exempt credit card loans from being "
+            "placed on nonaccrual status as permitted by regulatory guidance.",
+            "Evolving legal frameworks and guidance, including the EU AI Act, other "
+            "international regulatory regimes, and emerging U.S. state laws, may impose new "
+            "obligations on us.",
+            "Although we believe our treatment of digital asset transactions is consistent "
+            "with existing guidance provided by the IRS, the IRS may disagree with our "
+            "treatment.",
+        ],
+    )
+    def test_accounting_tax_and_regulatory_guidance_not_tagged(self, text: str) -> None:
+        assert "guidance" not in tag_topics(text)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "The net addition was driven by loan growth in Card Services and the impact of "
+            "changes in the Firm's weighted-average macroeconomic outlook.",
+            "On November 3, 2025, Moody's revised the outlook for the Parent Company to stable "
+            "from developing.",
+            'In August 2026, we received a credit rating of A with a "stable" outlook from '
+            "Fitch Ratings.",
+            "Adverse changes in our or our customers' credit ratings and outlooks could cause "
+            "further volatility.",
+            "A decrease in the long-term economic outlook and future cash flows of our business "
+            "could significantly impact asset values.",
+        ],
+    )
+    def test_macro_and_rating_outlooks_not_tagged(self, text: str) -> None:
+        assert "outlook" not in tag_topics(text)
+
+    def test_exclusions_apply_per_sentence(self) -> None:
+        text = f"{JPM_ASU} {JPM_NII_NEW}"
+        assert "guidance" in tag_topics(text)
+
+    def test_custom_radar_is_not_filtered(self) -> None:
+        radar = {"guidance": [r"\bguidance\b"]}
+        assert tag_topics(JPM_ASU, radar) == ["guidance"]
+        assert tag_topics(JPM_ASU, radar_from_keywords(["guidance"])) == ["guidance"]
+
+    def test_guidance_revision_outranks_accounting_boilerplate(self) -> None:
+        revision = _modified(diff_section(SECTION_MDNA, JPM_NII_OLD, JPM_NII_NEW))
+        assert "guidance" in revision.flagged_topics
+        (asu,) = diff_section(SECTION_MDNA, "", JPM_ASU)
+        assert asu.flagged_topics == []
+        assert revision.materiality_score > asu.materiality_score
+        filler = [_diff(change="added", score=0.65, new_index=100 + i) for i in range(40)]
+        kept = rank_and_cap([*filler, revision], DEFAULT_MAX_DIFFS)
+        assert revision in kept
+        assert kept[0] is revision
+
+    def test_guidance_change_is_not_numeric_discounted(self) -> None:
+        kwargs = {"similarity_score": 0.82, "word_count": 25, "numeric_share": 1.0}
+        guidance = materiality_score("modified", SECTION_MDNA, topics=["guidance"], **kwargs)
+        other = materiality_score("modified", SECTION_MDNA, topics=["covenant"], **kwargs)
+        assert guidance > other
+        # topics of the changed sentences decide (a guidance mention elsewhere does not)
+        unrelated = materiality_score(
+            "modified", SECTION_MDNA, topics=["guidance"], changed_topics=[], **kwargs
+        )
+        assert unrelated < guidance
+
+
+class TestCustomerConcentrationRadar:
+    """DIF-9."""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "We depend on a small number of customers for a substantial portion of our "
+            "business, and we expect that a small number of customers will continue to account "
+            "for a significant part of our revenue and receivables in the future.",
+            "For the third quarter of fiscal year 2027, three direct customers represented 14%, "
+            "11%, and 11% of total revenue, all of which were primarily attributable to the "
+            "Compute & Networking segment.",
+            "Our revenue is concentrated among a limited number of direct and indirect "
+            "customers and this trend may continue.",
+            "We generate a significant amount of our revenue from a limited number of indirect "
+            "customers, some individually representing 10% or more of our revenue.",
+        ],
+    )
+    def test_concentration_phrasings_are_tagged(self, text: str) -> None:
+        assert "customer concentration" in tag_topics(text)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "These risks are heightened in regions where the Company has a concentration of "
+            "customers, operations, employees, suppliers or manufacturing.",
+            "If the USG changes its export control policies or denies licenses to significant "
+            "customers, our business could be harmed.",
+        ],
+    )
+    def test_geographic_and_licensing_mentions_not_tagged(self, text: str) -> None:
+        assert "customer concentration" not in tag_topics(text)
+
+
+# AAPL 10-Q 2026-05-01 -> 2026-07-31 and KO 10-Q 2026-07-29 -> 2026-10-28 (MD&A)
+AAPL_MAC_OLD = (
+    "Mac net sales increased during the second quarter of 2026 compared to the second quarter "
+    "of 2025 due to higher net sales of laptops. Year-over-year Mac net sales during the first "
+    "six months of 2026 were relatively flat."
+)
+AAPL_IPAD_OLD = (
+    "iPad net sales increased during the second quarter and first six months of 2026 compared "
+    "to the same periods in 2025 primarily due to higher net sales of iPad, partially offset "
+    "by lower net sales of iPad mini."
+)
+AAPL_MAC_NEW = (
+    "Mac net sales increased during the third quarter and first nine months of 2026 compared "
+    "to the same periods in 2025 due to higher net sales of laptops."
+)
+AAPL_IPAD_NEW = (
+    "iPad net sales decreased during the third quarter of 2026 compared to the third quarter "
+    "of 2025 primarily due to lower net sales of iPad mini and iPad Air. Year-over-year iPad "
+    "net sales increased during the first nine months of 2026 primarily due to higher net "
+    "sales of iPad, partially offset by lower net sales of iPad mini."
+)
+KO_QTD_OLD = (
+    "During the three months ended July 3, 2026, other income (loss) - net was income of $370 "
+    "million. The Company recognized a net gain of $320 million related to realized and "
+    "unrealized gains and losses on equity securities and trading debt securities as well as "
+    "realized gains and losses on available-for-sale debt securities, dividend income of $38 "
+    "million and net foreign currency exchange losses of $37 million. The Company also "
+    "recorded a $66 million reduction in the previously recorded impairment charge related to "
+    "our bottling operations in Africa, which are held for sale. This reduction is based on "
+    "management's revised estimates. Other income (loss) - net also included $14 million of "
+    "costs related to our trade accounts receivable factoring program."
+)
+KO_YTD_OLD = (
+    "During the six months ended July 3, 2026, other income (loss) - net was income of $391 "
+    "million. The Company recognized a net gain of $301 million related to realized and "
+    "unrealized gains and losses on equity securities and trading debt securities as well as "
+    "realized gains and losses on available-for-sale debt securities, dividend income of $71 "
+    "million and net foreign currency exchange losses of $7 million. The Company also "
+    "recorded a $56 million reduction in the previously recorded impairment charge related to "
+    "our bottling operations in Africa, which are held for sale. This reduction is based on "
+    "management's revised estimates. Other income (loss) - net also included $27 million of "
+    "costs related to our trade accounts receivable factoring program."
+)
+KO_QTD_NEW = (
+    "During the three months ended October 2, 2026, other income (loss) - net was a loss of "
+    "$155 million. The Company recorded expense of $194 million related to the non-service "
+    "cost components of net periodic benefit cost, which included charges of $167 million and "
+    "$25 million for a settlement loss and special termination benefits, respectively, related "
+    "to a non-U.S. pension plan and foreign currency exchange losses of $29 million. Other "
+    "income (loss) - net also included $14 million of costs related to our trade accounts "
+    "receivable factoring program. Additionally, other income (loss) - net included a net gain "
+    "of $37 million related to realized and unrealized gains and losses on equity securities "
+    "and trading debt securities as well as realized gains and losses on available-for-sale "
+    "debt securities and dividend income of $44 million. The Company also recorded a $5 "
+    "million reduction in the previously recorded impairment charge related to our bottling "
+    "operations in Africa, which are held for sale. This reduction is based on management's "
+    "revised estimates."
+)
+KO_YTD_NEW = (
+    "During the nine months ended October 2, 2026, other income (loss) - net was income of "
+    "$236 million. The Company recognized a net gain of $338 million related to realized and "
+    "unrealized gains and losses on equity securities and trading debt securities as well as "
+    "realized gains and losses on available-for-sale debt securities and dividend income of "
+    "$115 million. Additionally, other income (loss) - net included expense of $196 million "
+    "related to the non-service cost components of net periodic benefit cost, which included "
+    "charges of $167 million and $25 million for a settlement loss and special termination "
+    "benefits, respectively, related to a non-U.S. pension plan. The Company also recorded net "
+    "foreign currency exchange losses of $36 million and a $61 million reduction in the "
+    "previously recorded impairment charge related to our bottling operations in Africa, which "
+    "are held for sale. This reduction is based on management's revised estimates. Other "
+    "income (loss) - net also included $41 million of costs related to our trade accounts "
+    "receivable factoring program."
+)
+
+
+class TestPairing:
+    """DIF-5 (crossed pairs), DIF-6 (unchanged fragment hosts), DIF-7 (scattered splits)."""
+
+    def test_template_paragraphs_are_not_cross_paired(self) -> None:
+        old = _section(AAPL_MAC_OLD, AAPL_IPAD_OLD)
+        new = _section(AAPL_MAC_NEW, AAPL_IPAD_NEW)
+        # the crossed pair is the single most similar one, so greedy pairing alone crosses
+        assert similarity(AAPL_IPAD_OLD, AAPL_MAC_NEW) > max(
+            similarity(AAPL_MAC_OLD, AAPL_MAC_NEW), similarity(AAPL_IPAD_OLD, AAPL_IPAD_NEW)
+        )
+        diffs = diff_section(SECTION_MDNA, old, new)
+        assert sorted((d.old_index, d.new_index) for d in diffs) == [(0, 0), (1, 1)]
+        assert all(d.change_type == "modified" for d in diffs)
+
+    def test_quarter_paragraph_pairs_with_quarter_paragraph(self) -> None:
+        old = _section(KO_QTD_OLD, KO_YTD_OLD)
+        new = _section(KO_QTD_NEW, KO_YTD_NEW)
+        diffs = diff_section(SECTION_MDNA, old, new)
+        pairs = {(d.old_index, d.new_index) for d in diffs if d.change_type == "modified"}
+        assert pairs == {(0, 0), (1, 1)}
+
+    def test_quarter_and_year_to_date_periods_are_masked_apart(self) -> None:
+        three = de._comparison_key("During the three months ended July 3, 2026, income rose.")
+        six = de._comparison_key("During the six months ended July 3, 2026, income rose.")
+        nine = de._comparison_key("During the nine months ended October 2, 2026, income rose.")
+        assert three != six
+        assert six == nine
+
+    def test_new_paragraph_reusing_an_unchanged_sentence_is_added(self) -> None:
+        new_risk = (
+            "We are subject to new export licensing requirements for shipments of our data "
+            "center accelerators to customers in several countries, and licenses may be "
+            "delayed or denied. Any of these actions could have a material adverse effect on "
+            "our business, financial condition and results of operations."
+        )
+        a = DEBT + " Any of these actions could have a material adverse effect on our "
+        a += "business, financial condition and results of operations."
+        diffs = diff_section(
+            SECTION_RISK_FACTORS, _section(a, SUPPLY), _section(a, SUPPLY, new_risk)
+        )
+        assert [(d.change_type, d.new_index) for d in diffs] == [("added", 2)]
+        assert diffs[0].new_text == new_risk
+
+    def test_dropped_paragraph_sharing_a_sentence_is_removed(self) -> None:
+        tail = (
+            " Any of these actions could have a material adverse effect on our business, "
+            "financial condition and results of operations."
+        )
+        dropped = PANDEMIC + tail
+        diffs = diff_section(
+            SECTION_RISK_FACTORS,
+            _section(DEBT + tail, SUPPLY, dropped),
+            _section(DEBT + tail, SUPPLY),
+        )
+        assert [(d.change_type, d.old_index) for d in diffs] == [("removed", 2)]
+
+    def test_split_around_inserted_paragraph_is_only_added(self) -> None:
+        whole = f"{CUSTOMER_OLD} {EXPORT_OLD}"
+        diffs = diff_section(
+            SECTION_RISK_FACTORS,
+            _section(whole, DEBT),
+            _section(CUSTOMER_OLD, INVESTIGATION, EXPORT_OLD, DEBT),
+        )
+        assert [(d.change_type, d.new_text) for d in diffs] == [("added", INVESTIGATION)]
+
+    def test_split_around_moved_paragraph_is_unchanged(self) -> None:
+        whole = f"{CUSTOMER_OLD} {EXPORT_OLD}"
+        old = _section(whole, DEBT, SUPPLY)
+        new = _section(CUSTOMER_OLD, SUPPLY, EXPORT_OLD, DEBT)
+        assert diff_section(SECTION_RISK_FACTORS, old, new) == []
+
+    def test_merge_around_removed_paragraph_is_only_removed(self) -> None:
+        whole = f"{CUSTOMER_OLD} {EXPORT_OLD}"
+        diffs = diff_section(
+            SECTION_RISK_FACTORS,
+            _section(CUSTOMER_OLD, PANDEMIC, EXPORT_OLD, DEBT),
+            _section(whole, DEBT),
+        )
+        assert [(d.change_type, d.old_text) for d in diffs] == [("removed", PANDEMIC)]
+
+
+class TestSegmentationFixes:
+    """DIF-8 (bullet lead-ins), DIF-10 (page-break joins), DIF-11 (table header rows)."""
+
+    JPM_TAX = (
+        "Quarterly results\n\n"
+        "The effective tax rate increased driven by:\n\n"
+        "•the current-period tax expense related to the filing of prior-year tax returns "
+        "as compared with a benefit in the prior year, and \n\n"
+        "•changes in the level and mix of income and expenses subject to U.S. federal, "
+        "state and local taxes,\n\n"
+        "largely offset by \n\n"
+        "•tax benefits related to the resolution of certain tax audits.\n\n"
+        "Year-to-date results"
+    )
+
+    def test_bullets_join_their_lead_in(self) -> None:
+        assert split_paragraphs(self.JPM_TAX) == [
+            "The effective tax rate increased driven by: the current-period tax expense "
+            "related to the filing of prior-year tax returns as compared with a benefit in the "
+            "prior year, and changes in the level and mix of income and expenses subject to "
+            "U.S. federal, state and local taxes, largely offset by tax benefits related to the "
+            "resolution of certain tax audits."
+        ]
+
+    def test_standalone_connector_line_is_kept_in_the_run(self) -> None:
+        text = (
+            "Noninterest expense increased driven by:\n\n"
+            "•higher compensation expense.\n\n"
+            "partially offset by\n\n"
+            "•lower legal expense.\n\n"
+            "Credit costs were stable as charge-offs remained in line with expectations."
+        )
+        assert split_paragraphs(text) == [
+            "Noninterest expense increased driven by: higher compensation expense. partially "
+            "offset by lower legal expense.",
+            "Credit costs were stable as charge-offs remained in line with expectations.",
+        ]
+
+    def test_bullet_run_without_punctuation_uses_semicolons(self) -> None:
+        text = (
+            "Our principal products include:\n\n•server microprocessors and accelerators"
+            "\n\n•client processors for desktops and notebooks"
+        )
+        assert split_paragraphs(text) == [
+            "Our principal products include: server microprocessors and accelerators; client "
+            "processors for desktops and notebooks"
+        ]
+
+    def test_duplicate_footnotes_are_collapsed(self) -> None:
+        footnote = (
+            "In the first quarter of 2026, Risk functions supporting the Firm's lines of "
+            "business were centralized, and the associated expense is now reported in the "
+            "Corporate segment."
+        )
+        new_mdna = _section(*(f"({m}){footnote}" for m in "bcde"), SUPPLY)
+        result = build_filing_diff(
+            _filing_sections({SECTION_MDNA: new_mdna}, accession=CURRENT_ACC),
+            _filing_sections({SECTION_MDNA: SUPPLY}, accession=PRIOR_ACC),
+        )
+        assert [d.change_type for d in result.diffs] == ["added"]
+        assert result.diff_counts == {"added": 1, "removed": 0, "modified": 0}
+        assert result.total_diffs_before_cap == 1
+        assert result.section_counts == {SECTION_MDNA: {"added": 1, "removed": 0, "modified": 0}}
+        (note,) = [w for w in result.warnings if w.code == "duplicate_diffs_collapsed"]
+        assert note.severity == "info"
+        assert note.message.startswith("3 repeated")
+
+    @pytest.mark.parametrize(
+        ("raw", "joined"),
+        [
+            (
+                "Based on this assessment, the Company concluded that the fair value of the "
+                "trademark was less than its carrying value and recorded an additional "
+                "impairment charge of \n\n40\n\n$960\u00a0million. The decrease in fair value "
+                "was primarily driven by higher discount rates.",
+                "impairment charge of $960 million. The decrease",
+            ),
+            (
+                "•Fixed Income Markets revenue was $5.4 billion, down 4%, driven by lower "
+                "revenue in Commodities, \n\n29\n\nRates, Credit and Public Finance, largely "
+                "offset by higher revenue in Currencies & Emerging Markets.",
+                "Commodities, Rates, Credit and Public Finance",
+            ),
+            (
+                "The investigation related to statements by Mr. Puri, our former Executive "
+                "Vice \n\n30\n\nPresident, Worldwide Field Operations, related to a "
+                "relationship with a former sales leader.",
+                "Executive Vice President, Worldwide Field Operations",
+            ),
+        ],
+    )
+    def test_sentences_broken_by_page_numbers_are_rejoined(self, raw: str, joined: str) -> None:
+        (paragraph,) = split_paragraphs(raw)
+        assert joined in paragraph
+
+    def test_heading_after_page_number_stays_separate(self) -> None:
+        raw = (
+            "Distribution of Daily Backtesting Gains and Losses\n\n82\n\n"
+            "Structural interest rate risk management\n\n"
+            "The effect of interest rate exposure on the Firm's reported net income is "
+            "important as interest rate risk represents one of the Firm's significant market "
+            "risks."
+        )
+        assert normalize_text(raw).split("\n\n")[:2] == [
+            "Distribution of Daily Backtesting Gains and Losses",
+            "Structural interest rate risk management",
+        ]
+
+    def test_table_header_rows_are_dropped(self) -> None:
+        header = (
+            "Three months ended September 30,  Secured by real estate  Commercial and "
+            "industrial  Other  Total"
+        )
+        assert len(header.split()) > 12
+        assert split_paragraphs(header) == []
+        assert split_paragraphs(header.replace("Three", "Nine")) == []
+
+    def test_long_unpunctuated_prose_line_is_kept(self) -> None:
+        line = (
+            "Our results for the quarter reflect higher demand for data center products across "
+            "all regions"
+        )
+        assert split_paragraphs(f"{DEBT}\n{line}") == [DEBT, line]
+
+    def test_table_row_with_prose_cell_is_kept(self) -> None:
+        row = (
+            "Internal-Use Software  Requires software cost capitalization to begin when "
+            "management has committed to funding the project.  Under evaluation"
+        )
+        assert de._clean_line(row).tabular  # type: ignore[union-attr]
+        assert len(split_paragraphs(row)) == 1
+
+
+# ---------------------------------------------------------------------------
+# Cap fairness (DIF-3) and section counts
+# ---------------------------------------------------------------------------
+
+RF_STUB = _section(
+    "There have been no material changes to the risk factors disclosed in Part I, Item 1A of "
+    "our Annual Report on Form 10-K for the fiscal year ended December 31, 2025.",
+    "You should carefully consider the risks described in our Annual Report, which could "
+    "materially affect our business, financial condition or future results.",
+)
+_REGIONS = (
+    "North America", "Latin America", "Western Europe", "Eastern Europe", "the Middle East",
+    "Africa", "India", "China", "Japan", "Southeast Asia",
+)  # fmt: skip
+_RISK_TEMPLATES = (
+    "Litigation and regulatory investigations relating to our {product} business in {region} "
+    "could result in fines, penalties and injunctions that materially harm our results.",
+    "We face intense competition in {region} for {product}, and competitors with greater "
+    "resources could reduce our margins and market share.",
+    "Changes in tariffs and trade policies affecting {product} imported into {region} could "
+    "increase our costs and reduce demand for our services.",
+)
+_PRODUCTS = (
+    "stablecoin", "payments", "custody", "treasury", "lending", "wallet", "settlement",
+    "exchange", "data", "compliance",
+)  # fmt: skip
+MANY_RISKS = _section(
+    *(
+        template.format(product=product, region=region)
+        for template in _RISK_TEMPLATES
+        for product in _PRODUCTS
+        for region in _REGIONS
+    )
+)
+MDNA_FIVE_OLD = _section(
+    "Revenue and reserve income increased due to higher average stablecoin circulation, "
+    "partially offset by lower interest rates on reserve assets.",
+    "Distribution and transaction costs increased primarily due to higher payments to our "
+    "distribution partners under revised commercial arrangements.",
+    "Compensation expenses increased due to higher headcount in engineering and compliance "
+    "functions to support product development.",
+    "We expect to fund our operations with existing cash and cash equivalents and cash "
+    "generated from operations for at least the next twelve months.",
+    "Other income decreased primarily due to lower gains on our strategic investments in "
+    "digital asset companies.",
+)
+MDNA_FIVE_NEW = _section(
+    "Revenue and reserve income increased due to higher average stablecoin circulation and "
+    "growth in other revenue from subscription and services, partially offset by sharply lower "
+    "interest rates on reserve assets.",
+    "Distribution and transaction costs increased primarily due to a new revenue sharing "
+    "agreement with our largest distribution partner and higher stablecoin circulation.",
+    "Compensation expenses increased due to stock-based compensation recognized upon our "
+    "initial public offering and higher headcount in engineering functions.",
+    "We expect to fund our operations and planned acquisitions with existing cash, the net "
+    "proceeds of our initial public offering and cash generated from operations for at least "
+    "the next twelve months.",
+    "Other income increased primarily due to unrealized gains on our strategic investments and "
+    "interest earned on corporate cash balances.",
+)
+
+
+class TestCapFairness:
+    def test_format_change_cannot_crowd_out_mdna(self) -> None:
+        assert len(split_paragraphs(MANY_RISKS)) == 300
+        result = build_filing_diff(
+            _filing_sections(
+                {SECTION_RISK_FACTORS: RF_STUB, SECTION_MDNA: MDNA_FIVE_NEW}, accession=CURRENT_ACC
+            ),
+            _filing_sections(
+                {SECTION_RISK_FACTORS: MANY_RISKS, SECTION_MDNA: MDNA_FIVE_OLD},
+                accession=PRIOR_ACC,
+            ),
+            comparison="year_over_year",
+            max_diffs=40,
+        )
+        assert "section_size_mismatch" in [w.code for w in result.warnings]
+        mdna = [d for d in result.diffs if d.section_name == SECTION_MDNA]
+        assert len(mdna) == 5
+        assert all(d.change_type == "modified" for d in mdna)
+        assert len(result.diffs) == 40
+        assert result.diff_counts["removed"] >= 300
+        assert result.section_counts[SECTION_RISK_FACTORS]["removed"] >= 300
+        assert result.section_counts[SECTION_MDNA] == {"added": 0, "removed": 0, "modified": 5}
+        scores = [d.materiality_score for d in result.diffs]
+        assert scores == sorted(scores, reverse=True)  # "diff #N" stays globally ranked
+
+    def test_size_mismatch_down_weights_added_and_removed(self) -> None:
+        current = _filing_sections({SECTION_RISK_FACTORS: RF_STUB}, accession=CURRENT_ACC)
+        prior = _filing_sections({SECTION_RISK_FACTORS: MANY_RISKS}, accession=PRIOR_ACC)
+        result = build_filing_diff(current, prior, max_diffs=1000)
+        removed = [d for d in result.diffs if d.change_type == "removed"]
+        raw = diff_section(SECTION_RISK_FACTORS, MANY_RISKS, RF_STUB)
+        raw_removed = {d.old_index: d.materiality_score for d in raw if d.change_type == "removed"}
+        for d in removed:
+            assert d.materiality_score == pytest.approx(
+                raw_removed[d.old_index] * de.SIZE_MISMATCH_FACTOR, abs=1e-4
+            )
+
+    def test_rank_and_cap_section_floor(self) -> None:
+        rf = [_diff(score=3.0, new_index=i) for i in range(50)]
+        mdna = [_diff(section=SECTION_MDNA, score=0.5, new_index=i) for i in range(5)]
+        plain = rank_and_cap([*rf, *mdna], 40)
+        assert all(d.section_name == SECTION_RISK_FACTORS for d in plain)
+        floored = rank_and_cap([*rf, *mdna], 40, min_per_section=10)
+        assert len(floored) == 40
+        assert [d.section_name for d in floored[-5:]] == [SECTION_MDNA] * 5
+        assert floored[:35] == plain[:35]
+        assert rank_and_cap([*rf, *mdna], 3, min_per_section=10) == [rf[0], rf[1], rf[2]]
+        with pytest.raises(ValueError):
+            rank_and_cap(rf, 10, min_per_section=-1)
+
+    def test_section_counts_are_consistent_with_diff_counts(self) -> None:
+        current = _filing_sections(
+            {SECTION_RISK_FACTORS: RF_NEW, SECTION_MDNA: MDNA_NEW}, accession=CURRENT_ACC
+        )
+        prior = _filing_sections(
+            {SECTION_RISK_FACTORS: RF_OLD, SECTION_MDNA: MDNA_OLD}, accession=PRIOR_ACC
+        )
+        result = build_filing_diff(current, prior, max_diffs=2)
+        assert list(result.section_counts) == result.sections_compared
+        for change in ("added", "removed", "modified"):
+            assert result.diff_counts[change] == sum(
+                counts[change] for counts in result.section_counts.values()
+            )
+        assert sum(result.diff_counts.values()) == result.total_diffs_before_cap
+        assert len(result.diffs) == 2

@@ -14,6 +14,33 @@ Pipeline for one section pair::
     raw text --normalize_text--> clean text --split_paragraphs--> paragraphs (boilerplate out)
     old/new paragraphs --align (exact, split/merge, fuzzy)--> added / removed / modified
     each diff --tag_topics + materiality--> ParagraphDiff ; all sections --rank_and_cap--> top N
+
+Trivial vs. material edits
+--------------------------
+A paired paragraph whose similarity exceeds ``MODIFIED_MAX_SIMILARITY`` (0.92) is a
+*trivial* edit and is not reported: a typo, plural, punctuation or formatting change, a
+synonym swap within one modal class ("may" -> "could"), or a date / period roll-over (full
+dates and period lengths are masked before comparison). Similarity is diluted by paragraph
+length, so a high score alone does not make an edit trivial. A pair above the threshold is
+kept as ``modified`` when any changed span (``difflib`` opcodes over the word tokens) is a
+*material small edit*:
+
+* a negation flip ("will be sufficient" -> "will not be sufficient", "was effective" ->
+  "was not effective");
+* a modality flip between hypothetical (may/might/could/would/should/can), firm
+  (will/shall/must) and realized (has/have/had) wording, e.g. a risk that "could increase"
+  costs now "has and may continue to increase" them;
+* a direction flip ("expect gross margin to increase" -> "decrease") or an intensity
+  change ("adversely" -> "materially adversely");
+* a clause or sentence of >= 6 content words added, removed or rewritten;
+* a radar topic that appears in, or disappears from, the changed sentences (a new subpoena
+  sentence);
+* a changed figure inside a sentence tagged ``guidance`` / ``outlook``.
+
+For such a kept pair, ``old_text`` / ``new_text`` hold only the changed sentences (with
+one neighbouring sentence of context; " ... " joins non-adjacent groups) and
+``similarity_score`` is measured on those sentences, so a sentence appended to a very long
+paragraph is never clipped away.
 """
 
 from __future__ import annotations
@@ -26,7 +53,7 @@ import logging
 import math
 import re
 import unicodedata
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -44,15 +71,25 @@ from earnings_analyzer.models import (
     FilingDiffResult,
     FilingSections,
     ParagraphDiff,
+    WarningSeverity,
 )
 
 logger = logging.getLogger(__name__)
 
 #: Similarity band for ``modified``: below 0.35 the pair is treated as removed + added,
-#: above 0.92 the change is trivial (typo/date tweak) and is ignored.
+#: above 0.92 the change is trivial (typo/date/formatting-only) and is ignored unless it is
+#: a material small edit (see the module docstring).
 MODIFIED_MIN_SIMILARITY = 0.35
 MODIFIED_MAX_SIMILARITY = 0.92
 DEFAULT_MAX_DIFFS = 40
+
+#: ``build_filing_diff``: share of the cap reserved, split evenly, for the compared
+#: sections (each section gets ``int(max_diffs * SHARE / n_sections)`` guaranteed slots, in
+#: its own rank order) so one noisy section cannot crowd every other section out.
+SECTION_FLOOR_SHARE = 0.5
+#: Materiality multiplier for added/removed diffs of a section whose paragraph count changed
+#: 10x or more (``section_size_mismatch``: usually a format change, not new language).
+SIZE_MISMATCH_FACTOR = 0.25
 
 #: ``old_text``/``new_text`` longer than this are clipped at a word boundary (``truncated``).
 MAX_PARAGRAPH_CHARS = 1800
@@ -71,7 +108,15 @@ _WARNING_SOURCE = "diff_engine"
 
 DEFAULT_RADAR: Radar = MappingProxyType(
     {
-        "guidance": (r"(?<!accounting )(?<!authoritative )\bguidance\b",),
+        "guidance": (
+            r"(?<!accounting )(?<!authoritative )\bguidance\b",
+            # company guidance stated without the word: "Management expects net interest
+            # income to be approximately $106.2 billion", "we expect capex of about $2 billion"
+            r"\b(?:management|we|the (?:company|firm))\s+(?:now\s+)?"
+            r"(?:expects?|anticipates?|projects?)\b[^.]{0,120}?\b(?:to be|of)\s+"
+            r"(?:approximately|about|between|in the range of|at least)\b",
+            r"\b(?:full[- ]year|fourth[- ]quarter|next[- ]quarter)\s+(?:outlook|guidance)\b",
+        ),
         "outlook": (r"\boutlooks?\b",),
         "tariff": (
             r"\btariffs?\b",
@@ -98,11 +143,19 @@ DEFAULT_RADAR: Radar = MappingProxyType(
         ),
         "customer concentration": (
             r"\bcustomer concentration\b",
-            r"\bconcentration of (?:\w+ ){0,3}customers?\b",
-            r"\bsignificant customers?\b",
+            # not a geographic list ("a concentration of customers, operations, employees")
+            r"\bconcentration of (?:\w+ ){0,3}customers?\b"
+            r"(?!,\s*(?:operations|employees|suppliers|facilities|manufacturing))",
+            r"\bsignificant customers?\b(?=[^.]{0,120}\b(?:revenue|net sales|sales)\b)",
             r"\b(?:one|a small number of|a limited number of|a few|few|two|three) "
             r"(?:\w+ ){0,2}customers? (?:\w+ ){0,2}accounted for\b",
             r"\bcustomers? accounted for (?:approximately |about |over |more than )?\d",
+            r"\b(?:small|limited) number of (?:\w+ ){0,3}customers\b",
+            r"\bcustomers? (?:\w+ ){0,3}(?:account|accounts|accounted|represent|represents|"
+            r"represented)\b[^.]{0,40}\b(?:for|of)\b[^.]{0,60}\b(?:revenue|net sales|sales)\b",
+            r"\b(?:revenue|sales) (?:is|are|was|were|remains?) concentrated\b",
+            r"\b(?:largest|top (?:five|ten|\d+)|single|one|two|three|four) "
+            r"(?:direct |indirect |end )?customers?\b[^.]{0,80}\b(?:revenue|net sales)\b",
         ),
         "backlog": (r"\bbacklogs?\b",),
         "RPO": (
@@ -146,6 +199,40 @@ DEFAULT_RADAR: Radar = MappingProxyType(
     }
 )
 
+#: Sentence-level exclusions for the *default* radar only (custom radars are never
+#: filtered): a topic hit counts only when the sentence containing it matches none of the
+#: topic's exclusions. "guidance" in accounting-standard, tax and regulatory text and
+#: "outlook" in macroeconomic (CECL) or credit-rating text are not company guidance.
+DEFAULT_RADAR_EXCLUSIONS: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "guidance": (
+            r"(?-i:\bASUs?\b)|\baccounting standards? updates?\b",
+            r"\baccounting (?:standards?|pronouncements?)\b",
+            r"\b(?:prospective|retrospective)(?:ly)?\b[^.]{0,60}\b(?:basis|transition)\b",
+            r"\btransition (?:basis|method|approach)\b",
+            r"\badopt(?:s|ed|ion|ing)?\b|\bamend(?:s|ed|ments?)?\b|\beffective date\b",
+            r"(?-i:\b(?:OECD|IRS|GDPR|FASB|SEC)\b)|\bPillar Two\b",
+            r"\btax (?:authorities|rules|laws?|treatment|purposes|regulations)\b",
+            r"\bregulat(?:ory|ions?|ors?)\b|\binterpretations? and guidance\b",
+            r"\b(?:laws?|rules|legal frameworks?|frameworks?) and guidance\b",
+            r"\b(?:administrative|accounting|authoritative|interpretive|supervisory|"
+            r"government|governmental|agency) guidance\b",
+            r"\baccounting acquirer\b",
+            r"\b(?:new|this|such|that|related|additional|further|final|applicable) guidance\b",
+            r"\bguidance (?:issued|published|released|provided) by\b",
+            r"\bguidance (?:may|will|could|would) be issued\b",
+        ),
+        "outlook": (
+            r"\bmacro-?economic outlooks?\b",
+            r"\beconomic outlooks?\b",
+            r"\b(?:Moody's|S&P|Standard & Poor's|Fitch)\b",
+            r"\b(?:credit )?ratings? (?:and |or )?outlooks?\b",
+            r"\bcredit ratings?\b",
+            r"\"?\b(?:stable|positive|negative|developing)\"? outlooks?\b",
+        ),
+    }
+)
+
 # ---------------------------------------------------------------------------
 # Materiality weights (see ``materiality_score``)
 # ---------------------------------------------------------------------------
@@ -179,8 +266,11 @@ MODIFIED_MAGNITUDE_FLOOR = 0.25
 #: Multiplier for ``modified`` pairs whose changed tokens are all numbers (numbers are
 #: Python's job); scaled linearly by the numeric share of the changed tokens.
 NUMERIC_ONLY_FACTOR = 0.3
+#: Radar topics marking forward-looking company statements (see ``materiality_score``).
+FORWARD_LOOKING_TOPICS: frozenset[str] = frozenset({"guidance", "outlook"})
 
-_CHANGE_TYPE_ORDER: dict[str, int] = {"added": 0, "removed": 1, "modified": 2}
+_CHANGE_TYPES: tuple[ChangeType, ...] = ("added", "removed", "modified")
+_CHANGE_TYPE_ORDER: dict[str, int] = {change: i for i, change in enumerate(_CHANGE_TYPES)}
 
 # ---------------------------------------------------------------------------
 # Section extraction
@@ -454,10 +544,21 @@ _LIST_ITEM_END_RE = re.compile(r"[;,]\s*(?:and|or)$")
 class _Line:
     text: str
     tabular: bool  # had >= 2 column gaps (runs of 2+ spaces) and no terminal punctuation
+    label_row: bool = False  # tabular row whose cells are all short labels (a table header)
 
 
 #: Marker for lines removed without breaking the block (markdown table separator rows).
 _DROP = _Line("", True)
+_CELL_SPLIT_RE = re.compile(r"\s{2,}")
+_LABEL_CELL_MAX_WORDS = 6
+
+
+def _is_label_row(cells: Sequence[str]) -> bool:
+    """Every cell is a short, unpunctuated label ("Secured by real estate", "Total")."""
+    cells = [c for c in cells if c]
+    return len(cells) >= 2 and all(
+        len(c.split()) <= _LABEL_CELL_MAX_WORDS and not _TERMINAL_RE.search(c) for c in cells
+    )
 
 
 def _clean_line(raw: str) -> _Line | None:
@@ -465,6 +566,7 @@ def _clean_line(raw: str) -> _Line | None:
     blank line, ``_DROP`` for a line removed in place."""
     stripped = raw.strip()
     tabular = len(_COLUMN_GAP_RE.findall(stripped)) >= 2 and not _TERMINAL_RE.search(stripped)
+    label_row = tabular and _is_label_row(_CELL_SPLIT_RE.split(stripped))
     line = _SPACES_RE.sub(" ", stripped)
     if not line:
         return _Line("", False)
@@ -474,6 +576,7 @@ def _clean_line(raw: str) -> _Line | None:
         cells = [c.strip() for c in line.strip("|").split("|")]
         line = " ".join(c for c in cells if c)
         tabular = True
+        label_row = _is_label_row(cells)
         if not line:
             return _Line("", False)
     elif _MD_TABLE_SEP_RE.match(line) and "|" in line:
@@ -499,7 +602,7 @@ def _clean_line(raw: str) -> _Line | None:
     if bullet:
         rest = line[bullet.end() :].strip()
         line = f"- {rest}" if rest else ""
-    return _Line(_PUA_RE.sub("", line).strip(), tabular)
+    return _Line(_PUA_RE.sub("", line).strip(), tabular, label_row)
 
 
 def _is_page_furniture(line: str) -> bool:
@@ -547,14 +650,39 @@ def _is_figure_row(text: str) -> bool:
     return _is_numeric_token(tokens[-1]) or _is_numeric_token(tokens[0])
 
 
+#: A sentence cannot end on these words: "an impairment charge of | 40 | $960 million".
+_DANGLING_WORDS = frozenset(
+    {
+        "of", "to", "the", "a", "an", "and", "or", "in", "for", "by", "than", "with", "from",
+        "on", "at", "as", "were", "was", "our", "vice",
+    }
+)  # fmt: skip
+
+
 def _joins_across_break(prev: _Line, nxt: _Line) -> bool:
-    """A sentence broken by a page break: ``prev`` is unfinished prose, ``nxt`` continues."""
-    if prev.tabular or nxt.tabular or not nxt.text or not nxt.text[0].islower():
+    """A sentence broken by a page break: ``prev`` is unfinished prose, ``nxt`` continues.
+
+    ``prev`` must be >= 6 words of non-tabular prose without terminal punctuation (and not a
+    list item ending in "; and"). The continuation either starts lower-case, or - when it is
+    not a bullet item or a numeric row - starts with a figure / ``$`` / ``(`` / quote, or
+    follows a ``prev`` ending in a comma or a word no sentence ends on ("of", "the", "Vice").
+    A capitalized line after a complete-looking ``prev`` stays separate (headings).
+    """
+    if prev.tabular or nxt.tabular or not nxt.text:
         return False
     text = prev.text
     if _TERMINAL_RE.search(text) or _LIST_ITEM_END_RE.search(text):
         return False
-    return len(_ALPHA_WORD_RE.findall(text)) >= 6 and not _looks_numeric(text)
+    if len(_ALPHA_WORD_RE.findall(text)) < 6 or _looks_numeric(text):
+        return False
+    first = nxt.text[0]
+    if first.islower():
+        return True
+    if nxt.text.startswith("- ") or _looks_numeric(nxt.text):
+        return False
+    if first.isdigit() or first in "$(\"'":
+        return True
+    return text.endswith(",") or text.split()[-1].casefold() in _DANGLING_WORDS
 
 
 def _normalize_blocks(text: str) -> list[list[_Line]]:
@@ -684,6 +812,12 @@ def split_paragraphs(text: str) -> list[str]:
     followed by a lower-case start; otherwise each line starts a new paragraph
     (single-newline paragraphs, bullet items). Table rows are never joined: lines that end
     in a figure, and - in raw text - lines with >= 2 column gaps (runs of 2+ spaces).
+    A table header row (a single tabular line whose cells are all short labels, e.g. "Three
+    months ended September 30, | Secured by real estate | ... | Total") is dropped. A run of
+    bullet items that follows a lead-in ending in ``:`` is appended to the lead-in (items
+    joined with "; " unless already punctuated), together with connector lines such as
+    "largely offset by", so drivers and offsets keep their context; a run stops at the first
+    other paragraph, after ``_BULLET_RUN_MAX_ITEMS`` items or at ``MAX_PARAGRAPH_CHARS``.
     Leading bullet markers are dropped, and every paragraph for which ``is_boilerplate`` is
     true is removed. Order is preserved.
     """
@@ -691,19 +825,65 @@ def split_paragraphs(text: str) -> list[str]:
     for block in _normalize_blocks(text):
         longest = max(len(line.text) for line in block)
         current = block[0].text
+        lines_in_current = [block[0]]
         for prev, line in itertools.pairwise(block):
             if _soft_wrap(prev, line, longest):
                 current = f"{current} {line.text}"
+                lines_in_current.append(line)
             else:
-                paragraphs.append(current)
+                if not _is_header_row(lines_in_current):
+                    paragraphs.append(current)
                 current = line.text
-        paragraphs.append(current)
+                lines_in_current = [line]
+        if not _is_header_row(lines_in_current):
+            paragraphs.append(current)
     out: list[str] = []
-    for paragraph in paragraphs:
+    for paragraph in _join_bullet_runs(paragraphs):
         paragraph = paragraph[2:] if paragraph.startswith("- ") else paragraph
         paragraph = " ".join(paragraph.split())
         if not is_boilerplate(paragraph):
             out.append(paragraph)
+    return out
+
+
+def _is_header_row(lines: Sequence[_Line]) -> bool:
+    return len(lines) == 1 and lines[0].label_row
+
+
+_BULLET_RUN_MAX_ITEMS = 10
+_CONNECTOR_RE = re.compile(
+    r"^(?:partially|largely|predominantly|mostly|substantially|more than|in part)?\s*"
+    r"offset by:?$",
+    re.IGNORECASE,
+)
+_JOINED_END_RE = re.compile(r"(?:[.;,:!?][\"')\]]*|\b(?:and|or|by))$", re.IGNORECASE)
+
+
+def _join_bullet_runs(paragraphs: Sequence[str]) -> list[str]:
+    """Append bullet items (and "offset by" connectors) to a preceding lead-in ending in
+    ``:``; see ``split_paragraphs``."""
+    out: list[str] = []
+    i = 0
+    while i < len(paragraphs):
+        lead = paragraphs[i]
+        i += 1
+        if not lead.rstrip().endswith(":"):
+            out.append(lead)
+            continue
+        joined, items = lead.rstrip(), 0
+        while i < len(paragraphs) and items < _BULLET_RUN_MAX_ITEMS:
+            nxt = paragraphs[i].strip()
+            is_item = nxt.startswith("- ")
+            if not is_item and not _CONNECTOR_RE.match(nxt):
+                break
+            piece = nxt[2:].strip() if is_item else nxt
+            sep = " " if _JOINED_END_RE.search(joined) else "; "
+            if not piece or len(joined) + len(sep) + len(piece) > MAX_PARAGRAPH_CHARS:
+                break
+            joined = f"{joined}{sep}{piece}"
+            items += int(is_item)
+            i += 1
+        out.append(joined)
     return out
 
 
@@ -844,7 +1024,16 @@ def _clamp01(value: float) -> float:
 # ---------------------------------------------------------------------------
 
 _FrozenRadar = tuple[tuple[str, tuple[str, ...]], ...]
-_CompiledRadar = tuple[tuple[str, tuple[re.Pattern[str], ...]], ...]
+
+
+@dataclass(frozen=True)
+class _Topic:
+    name: str
+    patterns: tuple[re.Pattern[str], ...]
+    exclusions: tuple[re.Pattern[str], ...] = ()  # sentence-level (default radar only)
+
+
+_CompiledRadar = tuple[_Topic, ...]
 
 
 def _freeze_radar(radar: Radar) -> _FrozenRadar:
@@ -876,41 +1065,80 @@ def _freeze_radar(radar: Radar) -> _FrozenRadar:
     return tuple(frozen)
 
 
+def _compile_patterns(topic: str, patterns: Sequence[str]) -> tuple[re.Pattern[str], ...]:
+    regexes: list[re.Pattern[str]] = []
+    for pattern in patterns:
+        try:
+            regexes.append(re.compile(pattern, re.IGNORECASE))
+        except re.error as exc:
+            raise ValueError(f"radar topic {topic!r}: invalid regex {pattern!r}: {exc}") from exc
+    return tuple(regexes)
+
+
 @lru_cache(maxsize=64)
-def _compile_frozen(frozen: _FrozenRadar) -> _CompiledRadar:
-    compiled: list[tuple[str, tuple[re.Pattern[str], ...]]] = []
-    for topic, patterns in frozen:
-        regexes: list[re.Pattern[str]] = []
-        for pattern in patterns:
-            try:
-                regexes.append(re.compile(pattern, re.IGNORECASE))
-            except re.error as exc:
-                raise ValueError(
-                    f"radar topic {topic!r}: invalid regex {pattern!r}: {exc}"
-                ) from exc
-        compiled.append((topic, tuple(regexes)))
-    return tuple(compiled)
+def _compile_frozen(frozen: _FrozenRadar, exclusions: _FrozenRadar = ()) -> _CompiledRadar:
+    excluded = dict(exclusions)
+    return tuple(
+        _Topic(
+            topic,
+            _compile_patterns(topic, patterns),
+            _compile_patterns(topic, excluded.get(topic, ())),
+        )
+        for topic, patterns in frozen
+    )
+
+
+_FROZEN_DEFAULT_EXCLUSIONS: _FrozenRadar = tuple(
+    (topic, tuple(patterns)) for topic, patterns in DEFAULT_RADAR_EXCLUSIONS.items()
+)
 
 
 def _compiled_radar(radar: Radar | None) -> _CompiledRadar:
-    """Validated, compiled (and cached) radar; raises ``ValueError`` on malformed input."""
-    return _compile_frozen(_freeze_radar(DEFAULT_RADAR if radar is None else radar))
+    """Validated, compiled (and cached) radar; raises ``ValueError`` on malformed input.
+
+    Only the default radar (``None`` or ``DEFAULT_RADAR`` itself) gets the sentence-level
+    ``DEFAULT_RADAR_EXCLUSIONS``; custom radars match exactly what their patterns say.
+    """
+    if radar is None or radar is DEFAULT_RADAR:
+        return _compile_frozen(_freeze_radar(DEFAULT_RADAR), _FROZEN_DEFAULT_EXCLUSIONS)
+    return _compile_frozen(_freeze_radar(radar))
+
+
+def _split_sentences(text: str) -> list[str]:
+    return [s.strip() for s in _SENTENCE_SPLIT_RE.split(text) if s.strip()]
 
 
 def _match_topics(text: str, compiled: _CompiledRadar) -> list[str]:
-    return [topic for topic, regexes in compiled if any(rx.search(text) for rx in regexes)]
+    found: list[str] = []
+    sentences: list[str] | None = None
+    for topic in compiled:
+        if not any(rx.search(text) for rx in topic.patterns):
+            continue
+        if topic.exclusions:
+            if sentences is None:
+                sentences = _split_sentences(text) or [text]
+            if not any(
+                any(rx.search(s) for rx in topic.patterns)
+                and not any(ex.search(s) for ex in topic.exclusions)
+                for s in sentences
+            ):
+                continue
+        found.append(topic.name)
+    return found
 
 
 def radar_topics(radar: Radar | None = None) -> list[str]:
     """Topic names of ``radar`` (default radar when ``None``), in radar order."""
-    return [topic for topic, _ in _compiled_radar(radar)]
+    return [topic.name for topic in _compiled_radar(radar)]
 
 
 def tag_topics(text: str, radar: Radar | None = None) -> list[str]:
     """Radar topics (default radar when ``None``) whose patterns match ``text``, in radar order.
 
     Patterns are compiled with ``re.IGNORECASE`` (``(?-i:...)`` scopes case-sensitive
-    parts). Raises ``ValueError`` for a malformed radar.
+    parts). With the default radar a hit only counts when its sentence matches none of the
+    topic's ``DEFAULT_RADAR_EXCLUSIONS`` (accounting-standard "guidance", macroeconomic or
+    credit-rating "outlook"). Raises ``ValueError`` for a malformed radar.
     """
     if not text:
         _compiled_radar(radar)  # still validate
@@ -1004,12 +1232,14 @@ def materiality_score(
     topics: Sequence[str],
     word_count: int,
     numeric_share: float = 0.0,
+    changed_topics: Sequence[str] | None = None,
+    semantic_flip: bool = False,
 ) -> float:
     """Deterministic materiality (higher = more material), rounded to 4 decimals::
 
         magnitude = 1.0                                         for added / removed
                   = FLOOR + (1 - FLOOR) * (1 - sim) / (1 - MODIFIED_MIN_SIMILARITY)
-                                                                for modified (0.36 .. 1.0)
+                                                                for modified (0.25 .. 1.0)
         topics    = min(TOPIC_BONUS_CAP, sum(TOPIC_WEIGHTS.get(t, DEFAULT_TOPIC_WEIGHT)))
         length    = LENGTH_FACTOR_MIN + (1 - LENGTH_FACTOR_MIN)
                     * min(words, LENGTH_FACTOR_FULL_WORDS) / LENGTH_FACTOR_FULL_WORDS
@@ -1021,10 +1251,19 @@ def materiality_score(
     as much as new language); a modification scales with how much text changed
     (``FLOOR`` = ``MODIFIED_MAGNITUDE_FLOOR``) and is discounted by the share of changed
     tokens that are numbers (``numeric_share``, 0..1: routine figure updates are Python's
-    job). High-risk topics (going concern, material weakness 2.0; investigation, covenant
-    1.25; impairment, restructuring, litigation, guidance, outlook 1.0; others 0.5) add to
-    the base weight. Risk Factors weigh 1.2, MD&A 1.0, other sections 1.0. ``words`` is the
-    full (unclipped) paragraph length.
+    job). Two exceptions for ``modified``:
+
+    * a revised forward-looking statement - ``guidance`` or ``outlook`` among the topics of
+      the changed sentences (``changed_topics``; defaults to ``topics``) - gets
+      ``magnitude = 1`` and no numeric discount: a new guidance figure is a full change,
+      and Python never computes guidance;
+    * a ``semantic_flip`` (negation, modality or direction flip, see the module docstring)
+      gets ``magnitude = 1``: a reversed claim is not a small change however few words moved.
+
+    High-risk topics (going concern, material weakness 2.0; investigation, covenant 1.25;
+    impairment, restructuring, litigation, guidance, outlook 1.0; others 0.5) add to the
+    base weight. Risk Factors weigh 1.2, MD&A 1.0, other sections 1.0. ``words`` is the
+    full (unclipped) length of the compared text.
     """
     numeric = 1.0
     if change_type == "modified":
@@ -1033,6 +1272,11 @@ def materiality_score(
         magnitude = MODIFIED_MAGNITUDE_FLOOR + (1.0 - MODIFIED_MAGNITUDE_FLOOR) * change
         share = min(1.0, max(0.0, numeric_share))
         numeric = 1.0 - (1.0 - NUMERIC_ONLY_FACTOR) * share
+        focus = topics if changed_topics is None else changed_topics
+        if any(t in FORWARD_LOOKING_TOPICS for t in focus):
+            magnitude, numeric = 1.0, 1.0
+        elif semantic_flip:
+            magnitude = 1.0
     else:
         magnitude = 1.0
     topic_bonus = min(
@@ -1073,7 +1317,8 @@ _MONTHS = (
     r"sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
 )
 _FULL_DATE_RE = re.compile(rf"\b{_MONTHS}\.?\s+\d{{1,2}},?\s+\d{{4}}\b", re.IGNORECASE)
-_PERIOD_LENGTH_RE = re.compile(r"\b(?:three|six|nine|twelve|3|6|9|12)[\s-]+months?\b", re.I)
+_QTD_LENGTH_RE = re.compile(r"\b(?:three|3)[\s-]+months?\b", re.I)
+_YTD_LENGTH_RE = re.compile(r"\b(?:six|nine|twelve|6|9|12)[\s-]+months?\b", re.I)
 
 #: Fuzzy matching evaluates, per paragraph, only the best candidates by Jaccard index.
 _TOP_K_CANDIDATES = 8
@@ -1082,12 +1327,16 @@ _TOP_K_CANDIDATES = 8
 def _comparison_key(paragraph: str) -> str:
     """Case-folded paragraph with full dates and period lengths masked.
 
-    "As of September 26, 2026" vs "As of June 27, 2026" and "three months ended" vs "six
-    months ended" churn mechanically between consecutive reports; bare years, quarters
-    and amounts are kept because they can carry real changes (e.g. a closing that slips).
+    "As of September 26, 2026" vs "As of June 27, 2026" and "six months ended" vs "nine
+    months ended" churn mechanically between consecutive reports. Period lengths keep two
+    classes - quarter ("three months" -> ``<qtd> months``) and year-to-date ("six / nine /
+    twelve months" -> ``<ytd> months``) - so a quarter paragraph is not paired with its
+    year-to-date twin. Bare years, quarters and amounts are kept because they can carry
+    real changes (e.g. a closing that slips).
     """
     key = _FULL_DATE_RE.sub("<date>", paragraph)
-    key = _PERIOD_LENGTH_RE.sub("<n> months", key)
+    key = _QTD_LENGTH_RE.sub("<qtd> months", key)
+    key = _YTD_LENGTH_RE.sub("<ytd> months", key)
     return " ".join(key.casefold().split())
 
 
@@ -1148,6 +1397,48 @@ def _match_splits(
                     matched_whole.add(bucket.pop(0))
                     matched_parts.update(p.index for p in run)
                     break
+
+
+_SCATTERED_MIN_TOKENS = 8
+_SCATTERED_MIN_COVER = 0.9
+
+
+def _match_scattered_splits(
+    old: list[_Para], new: list[_Para], matched_old: set[int], matched_new: set[int]
+) -> None:
+    """Unchanged paragraphs split into pieces that are *not* consecutive (another paragraph
+    was inserted or moved between them), and the symmetric merge.
+
+    A remaining whole paragraph (>= 8 tokens) is unchanged when >= 2 remaining paragraphs of
+    the other filing (>= 8 tokens each) appear verbatim inside it and together cover
+    >= ``_SCATTERED_MIN_COVER`` of its tokens; the pieces are unchanged too.
+    """
+    for whole_side, parts_side, matched_whole, matched_parts in (
+        (old, new, matched_old, matched_new),
+        (new, old, matched_new, matched_old),
+    ):
+        candidates = [
+            q
+            for q in parts_side
+            if q.index not in matched_parts and len(q.tokens) >= _SCATTERED_MIN_TOKENS
+        ]
+        if len(candidates) < 2:
+            continue
+        for whole in whole_side:
+            if whole.index in matched_whole or len(whole.tokens) < _SCATTERED_MIN_TOKENS:
+                continue
+            pieces = [
+                q
+                for q in candidates
+                if q.index not in matched_parts
+                and len(q.key) < len(whole.key)
+                and q.content <= whole.content
+                and q.key in whole.key
+            ]
+            covered = sum(len(q.tokens) for q in pieces)
+            if len(pieces) >= 2 and covered >= _SCATTERED_MIN_COVER * len(whole.tokens):
+                matched_whole.add(whole.index)
+                matched_parts.update(q.index for q in pieces)
 
 
 def _match_fuzzy(
@@ -1218,7 +1509,55 @@ def _match_fuzzy(
         matched_old.add(oi)
         matched_new.add(ni)
         result.append((oi, ni, sim))
-    return result
+    return _improve_by_swaps(result, old_by_idx, new_by_idx)
+
+
+_SWAP_WINDOW = 4
+_SWAP_MAX_ROUNDS = 5
+
+
+def _improve_by_swaps(
+    pairs: list[tuple[int, int, float]],
+    old_by_idx: Mapping[int, _Para],
+    new_by_idx: Mapping[int, _Para],
+) -> list[tuple[int, int, float]]:
+    """2-opt repair of greedy pairing between template-like paragraphs.
+
+    Greedy best-first can cross two pairs ("Mac net sales increased" paired with "iPad net
+    sales decreased" and vice versa) when the crossed similarity happens to be the single
+    highest. For each accepted pair and the next ``_SWAP_WINDOW`` pairs (sorted by old
+    index), the partners are swapped when both swapped pairs stay >= ``MODIFIED_MIN_SIMILARITY``
+    and the summed similarity strictly increases; repeated until stable (deterministic, at
+    most ``_SWAP_MAX_ROUNDS`` rounds). Moved paragraphs stay supported: nothing forces a
+    monotonic alignment.
+    """
+    if len(pairs) < 2:
+        return pairs
+    cache: dict[tuple[int, int], float] = {}
+
+    def sim(oi: int, ni: int) -> float:
+        key = (oi, ni)
+        if key not in cache:
+            po, pn = old_by_idx[oi], new_by_idx[ni]
+            ratio = difflib.SequenceMatcher(None, po.tokens, pn.tokens, autojunk=False).ratio()
+            cache[key] = _clamp01(_combine(_jaccard(po.content, pn.content), ratio))
+        return cache[key]
+
+    ordered = sorted(pairs)
+    for _ in range(_SWAP_MAX_ROUNDS):
+        changed = False
+        for i in range(len(ordered)):
+            for j in range(i + 1, min(len(ordered), i + 1 + _SWAP_WINDOW)):
+                (o1, n1, s1), (o2, n2, s2) = ordered[i], ordered[j]
+                if (n1 < n2) == (o1 < o2):
+                    continue  # not crossed: keep the greedy choice
+                a, b = sim(o1, n2), sim(o2, n1)
+                if min(a, b) >= MODIFIED_MIN_SIMILARITY and a + b > s1 + s2 + 1e-9:
+                    ordered[i], ordered[j] = (o1, n2, a), (o2, n1, b)
+                    changed = True
+        if not changed:
+            break
+    return ordered
 
 
 def _contained_elsewhere(p: _Para, others: Sequence[_Para]) -> bool:
@@ -1391,6 +1730,291 @@ def _clip(text: str, limit: int = MAX_PARAGRAPH_CHARS) -> tuple[str, bool]:
     return cut.rstrip(" ,;:-") + _ELLIPSIS, True
 
 
+# ---------------------------------------------------------------------------
+# Material small edits (see the module docstring)
+# ---------------------------------------------------------------------------
+
+_NEGATORS = frozenset(
+    {
+        "not", "no", "never", "none", "nor", "neither", "cannot", "unable", "ineffective",
+        "inadequate", "insufficient", "unlikely", "immaterial",
+    }
+)  # fmt: skip
+#: Fixed phrases that contain a negator but negate nothing ("including, but not limited
+#: to", "not only ... but also", "no later than", "no more than").
+_NEGATION_EXCEPTIONS = frozenset(
+    {("not", "limited"), ("not", "only"), ("no", "later"), ("no", "more"), ("no", "less")}
+)
+#: Modal classes: a change between classes is a modality flip; a swap inside the
+#: hypothetical class ("may" -> "could", "Should taxes be assessed" -> "If taxes are
+#: assessed") is not. "realized" (has/have/had) only counts next to another modal, so a
+#: plain tense change ("expanded" -> "have expanded") is not a flip.
+_MODAL_CLASSES: Mapping[str, str] = MappingProxyType(
+    {
+        **dict.fromkeys(("may", "might", "could", "would", "should", "can", "if"), "hypothetical"),
+        **dict.fromkeys(("will", "shall", "must"), "firm"),
+        **dict.fromkeys(("has", "have", "had"), "realized"),
+    }
+)
+_UP_WORDS = frozenset(
+    {
+        "increase", "increased", "increases", "increasing", "higher", "rise", "rises",
+        "rising", "rose", "grow", "grows", "growing", "grew", "improve", "improved",
+        "improves", "improving", "improvement", "expand", "expanded", "expanding",
+        "expansion", "strengthen", "strengthened", "stronger", "favorable", "favorably",
+        "accelerate", "accelerated", "accelerating", "more", "gain", "gains",
+    }
+)  # fmt: skip
+_DOWN_WORDS = frozenset(
+    {
+        "decrease", "decreased", "decreases", "decreasing", "lower", "decline", "declined",
+        "declines", "declining", "fall", "falls", "falling", "fell", "reduce", "reduced",
+        "reduces", "reducing", "reduction", "worsen", "worsened", "deteriorate",
+        "deteriorated", "deteriorating", "deterioration", "contraction", "weaken",
+        "weakened", "weaker", "unfavorable", "unfavorably", "decelerate", "decelerated",
+        "decelerating", "less", "fewer", "loss", "losses",
+    }
+)  # fmt: skip
+_INTENSITY_WORDS = frozenset(
+    {
+        "material", "materially", "significant", "significantly", "substantial",
+        "substantially", "severe", "severely", "adverse", "adversely",
+    }
+)  # fmt: skip
+#: Opcodes with at most this many tokens per side are checked for flips (a long inserted
+#: sentence that merely contains "not" is a clause change, not a negation flip).
+_FLIP_MAX_TOKENS = 6
+#: Content (non-stop-word, non-numeric) tokens that make an inserted / deleted / rewritten
+#: span a clause change.
+_CLAUSE_MIN_CONTENT_TOKENS = 6
+_MASK_TOKENS = frozenset({"date", "qtd", "ytd", "months"})
+_YEAR_RE = re.compile(r"(?:19|20)\d\d")
+
+
+@dataclass(frozen=True)
+class _SentenceTokens:
+    texts: tuple[str, ...]
+    tokens: tuple[str, ...]  # comparison-key tokens of all sentences, in order
+    owner: tuple[int, ...]  # sentence index of each token
+
+    def window(self, indices: set[int]) -> tuple[str, tuple[str, ...]]:
+        """Text (non-adjacent groups joined by " ... ") and tokens of the given sentences."""
+        if not indices:
+            return "", ()
+        groups: list[list[int]] = []
+        for i in sorted(indices):
+            if groups and i == groups[-1][-1] + 1:
+                groups[-1].append(i)
+            else:
+                groups.append([i])
+        text = " ... ".join(" ".join(self.texts[i] for i in group) for group in groups)
+        tokens = tuple(t for t, o in zip(self.tokens, self.owner, strict=True) if o in indices)
+        return text, tokens
+
+    def span(self, start: int, end: int, *, context: bool) -> set[int]:
+        """Sentences overlapping tokens ``[start, end)``; with ``context`` (an insertion or
+        deletion) also the sentences on both sides of the gap."""
+        indices = set(self.owner[start:end])
+        if context:
+            if start > 0:
+                indices.add(self.owner[start - 1])
+            if end < len(self.owner):
+                indices.add(self.owner[end])
+        return indices
+
+
+def _sentence_tokens(text: str) -> _SentenceTokens:
+    texts = tuple(_split_sentences(text)) or (text.strip(),)
+    tokens: list[str] = []
+    owner: list[int] = []
+    for i, sentence in enumerate(texts):
+        sentence_tokens = _tokens(_comparison_key(sentence))
+        tokens.extend(sentence_tokens)
+        owner.extend([i] * len(sentence_tokens))
+    return _SentenceTokens(texts, tuple(tokens), tuple(owner))
+
+
+@dataclass(frozen=True)
+class _EditProfile:
+    """What changed between two paired texts (see ``_edit_profile``)."""
+
+    reasons: tuple[str, ...]  # material-small-edit reasons (empty: trivial)
+    flip: bool  # negation / modality flip, or a direction flip without figure changes
+    numeric_share: float  # share of changed tokens that contain a digit
+    changed_topics: tuple[str, ...]  # radar topics of the changed sentences (both sides)
+    old_window: str  # changed sentences (material spans only; "" when not material)
+    new_window: str
+    window_similarity: float
+
+    @property
+    def material(self) -> bool:
+        return bool(self.reasons)
+
+
+def _negations(tokens: Sequence[str], start: int, end: int) -> int:
+    """Negators in ``tokens[start:end]`` (the next token, even past ``end``, rules out
+    fixed phrases such as "not limited to")."""
+    count = 0
+    for i in range(start, end):
+        token = tokens[i]
+        if token not in _NEGATORS and not token.endswith("n't"):
+            continue
+        if i + 1 < len(tokens) and (token, tokens[i + 1]) in _NEGATION_EXCEPTIONS:
+            continue
+        count += 1
+    return count
+
+
+def _modal_counts(tokens: Sequence[str]) -> Counter[str]:
+    return Counter(_MODAL_CLASSES[t] for t in tokens if t in _MODAL_CLASSES)
+
+
+def _is_direction_flip(a: Sequence[str], b: Sequence[str]) -> bool:
+    up_a, up_b = any(t in _UP_WORDS for t in a), any(t in _UP_WORDS for t in b)
+    down_a, down_b = any(t in _DOWN_WORDS for t in a), any(t in _DOWN_WORDS for t in b)
+    return (up_a and down_b and not up_b) or (down_a and up_b and not down_b)
+
+
+def _content_count(tokens: Sequence[str]) -> int:
+    return sum(
+        1
+        for t in tokens
+        if t not in _STOPWORDS and t not in _MASK_TOKENS and not any(c.isdigit() for c in t)
+    )
+
+
+@dataclass(frozen=True)
+class _Op:
+    old_span: tuple[str, ...]
+    new_span: tuple[str, ...]
+    old_sents: set[int]
+    new_sents: set[int]
+    small: bool
+    negators: bool  # a negator on either side
+    modal: bool  # a modal on either side
+    intensity: bool  # an intensity word on either side
+    direction: bool
+    figures: bool  # a changed figure other than a bare year
+
+
+def _edit_profile(
+    old_text: str, new_text: str, compiled: _CompiledRadar, *, detailed: bool
+) -> _EditProfile:
+    """Opcode-level profile of a paired edit (``difflib`` opcodes over the comparison-key
+    tokens of both texts' sentences).
+
+    Negation, modality and intensity changes are netted over all small opcodes (<=
+    ``_FLIP_MAX_TOKENS`` tokens per side), so a rephrasing that moves a "not" or swaps "may"
+    for "could" is not a flip; direction flips are checked per opcode. Always computed:
+    ``flip`` (for ``materiality_score``), the numeric share of the changed tokens and the
+    radar topics of the changed sentences. With ``detailed`` (pairs above
+    ``MODIFIED_MAX_SIMILARITY``) also the material-small-edit ``reasons`` and the changed
+    sentence windows; see the module docstring for the rules.
+    """
+    a, b = _sentence_tokens(old_text), _sentence_tokens(new_text)
+    opcodes = difflib.SequenceMatcher(None, a.tokens, b.tokens, autojunk=False).get_opcodes()
+    changed = numeric = negation_delta = intensity_delta = 0
+    modal_old: Counter[str] = Counter()
+    modal_new: Counter[str] = Counter()
+    ops: list[_Op] = []
+    for tag, i1, i2, j1, j2 in opcodes:
+        if tag == "equal":
+            continue
+        old_span, new_span = a.tokens[i1:i2], b.tokens[j1:j2]
+        digits = [t for t in (*old_span, *new_span) if any(c.isdigit() for c in t)]
+        changed += len(old_span) + len(new_span)
+        numeric += len(digits)
+        small = len(old_span) <= _FLIP_MAX_TOKENS and len(new_span) <= _FLIP_MAX_TOKENS
+        neg_old, neg_new = _negations(a.tokens, i1, i2), _negations(b.tokens, j1, j2)
+        counts_old, counts_new = _modal_counts(old_span), _modal_counts(new_span)
+        int_old = sum(t in _INTENSITY_WORDS for t in old_span)
+        int_new = sum(t in _INTENSITY_WORDS for t in new_span)
+        modal = any(cls != "realized" for cls in (*counts_old, *counts_new))
+        if small:
+            negation_delta += neg_new - neg_old
+            intensity_delta += int_new - int_old
+            if modal:
+                modal_old.update(counts_old)
+                modal_new.update(counts_new)
+        context = tag != "replace"
+        ops.append(
+            _Op(
+                old_span,
+                new_span,
+                a.span(i1, i2, context=context),
+                b.span(j1, j2, context=context),
+                small,
+                negators=bool(neg_old or neg_new),
+                modal=modal,
+                intensity=bool(int_old or int_new),
+                direction=small and _is_direction_flip(old_span, new_span),
+                figures=any(not _YEAR_RE.fullmatch(t) for t in digits),
+            )
+        )
+
+    negation = negation_delta != 0
+    modality = +modal_old != +modal_new
+    intensity = intensity_delta != 0
+    direction = any(op.direction for op in ops)
+    topic_cache: dict[tuple[str, tuple[int, ...]], frozenset[str]] = {}
+
+    def topics_of(side: str, sents: _SentenceTokens, indices: set[int]) -> frozenset[str]:
+        key = (side, tuple(sorted(indices)))
+        if key not in topic_cache:
+            topic_cache[key] = frozenset(_match_topics(sents.window(indices)[0], compiled))
+        return topic_cache[key]
+
+    reasons: set[str] = set()
+    material_old: set[int] = set()
+    material_new: set[int] = set()
+    touched_old: set[int] = set()
+    touched_new: set[int] = set()
+    for op in ops:
+        touched_old |= op.old_sents
+        touched_new |= op.new_sents
+        if not detailed:
+            continue
+        op_reasons: list[str] = []
+        if op.small and negation and op.negators:
+            op_reasons.append("negation")
+        if op.small and modality and op.modal:
+            op_reasons.append("modality")
+        if op.small and intensity and op.intensity:
+            op_reasons.append("intensity")
+        if op.direction:
+            op_reasons.append("direction")
+        content = max(_content_count(op.old_span), _content_count(op.new_span))
+        if content >= _CLAUSE_MIN_CONTENT_TOKENS:
+            op_reasons.append("clause")
+        old_topics = topics_of("old", a, op.old_sents)
+        new_topics = topics_of("new", b, op.new_sents)
+        if old_topics != new_topics:
+            op_reasons.append("topic")
+        if op.figures and FORWARD_LOOKING_TOPICS & (old_topics | new_topics):
+            op_reasons.append("guidance figure")
+        if op_reasons:
+            reasons.update(op_reasons)
+            material_old |= op.old_sents
+            material_new |= op.new_sents
+
+    changed_topics = topics_of("old", a, touched_old) | topics_of("new", b, touched_new)
+    old_window = new_window = ""
+    window_similarity = 0.0
+    if reasons:
+        old_window, old_tokens = a.window(material_old)
+        new_window, new_tokens = b.window(material_new)
+        window_similarity = _token_similarity(old_tokens, new_tokens)
+    return _EditProfile(
+        reasons=tuple(sorted(reasons)),
+        flip=negation or modality or (direction and numeric == 0),
+        numeric_share=numeric / changed if changed else 0.0,
+        changed_topics=tuple(t.name for t in compiled if t.name in changed_topics),
+        old_window=old_window,
+        new_window=new_window,
+        window_similarity=window_similarity,
+    )
+
+
 def _make_diff(
     section_name: str,
     change_type: ChangeType,
@@ -1401,26 +2025,31 @@ def _make_diff(
     new_text: str | None,
     sim: float,
     compiled: _CompiledRadar,
+    profile: _EditProfile | None = None,
 ) -> ParagraphDiff:
     topics_found: set[str] = set()
     for text in (old_text, new_text):
         if text:
             topics_found.update(_match_topics(text, compiled))
-    topics = [topic for topic, _ in compiled if topic in topics_found]
+    topics = [topic.name for topic in compiled if topic.name in topics_found]
     words = max(len((old_text or "").split()), len((new_text or "").split()))
-    numeric_share = (
-        _numeric_share(old_text, new_text)
-        if change_type == "modified" and old_text is not None and new_text is not None
-        else 0.0
-    )
-    score = materiality_score(
-        change_type,
-        section_name,
-        similarity_score=sim,
-        topics=topics,
-        word_count=words,
-        numeric_share=numeric_share,
-    )
+    if change_type == "modified" and old_text is not None and new_text is not None:
+        if profile is None:
+            profile = _edit_profile(old_text, new_text, compiled, detailed=False)
+        score = materiality_score(
+            change_type,
+            section_name,
+            similarity_score=sim,
+            topics=topics,
+            word_count=words,
+            numeric_share=profile.numeric_share,
+            changed_topics=profile.changed_topics,
+            semantic_flip=profile.flip,
+        )
+    else:
+        score = materiality_score(
+            change_type, section_name, similarity_score=sim, topics=topics, word_count=words
+        )
     truncated = False
     if old_text is not None:
         old_text, cut = _clip(old_text)
@@ -1450,19 +2079,23 @@ def diff_section(
     Both texts go through ``split_paragraphs``; ``old_index``/``new_index`` are positions in
     those filtered paragraph lists. Alignment, in order:
 
-    1. exact: equal comparison keys (case-folded, full dates and "three/six/nine months"
-       masked) are unchanged, wherever they moved;
+    1. exact: equal comparison keys (case-folded, full dates and quarter / year-to-date
+       period lengths masked) are unchanged, wherever they moved;
     2. split/merge: an unchanged paragraph split into (or merged from) 2-3 consecutive
-       paragraphs is unchanged;
+       paragraphs is unchanged; so is one whose verbatim pieces reappear non-consecutively
+       (another paragraph inserted between them) and cover >= 90 % of its tokens;
     3. fuzzy 1:1: remaining pairs scored with ``similarity`` (on comparison keys) and paired
-       greedily best-first (ties: smaller relative-position drift, then indices);
-    4. fragments: a leftover paragraph that is mostly an (edited) part of a longer paragraph
-       of the other filing is compared with that paragraph's best contiguous sentence
-       window, so a paragraph split or merged *and* edited yields precise ``modified`` diffs
-       (``old_text``/``new_text`` hold the window; ``old_index``/``new_index`` the host);
-       the sentences a fragment claims are excluded from the host's own comparison;
-    5. classification: similarity above ``MODIFIED_MAX_SIMILARITY`` is a trivial edit and
-       dropped, ``MODIFIED_MIN_SIMILARITY``..max is ``modified``; unmatched new paragraphs
+       greedily best-first (ties: smaller relative-position drift, then indices), then
+       crossed neighbouring pairs are swapped when that raises the summed similarity;
+    4. fragments: a leftover paragraph that is mostly an (edited) part of a longer,
+       *changed* paragraph of the other filing is compared with that paragraph's best
+       contiguous sentence window, so a paragraph split or merged *and* edited yields
+       precise ``modified`` diffs (``old_text``/``new_text`` hold the window;
+       ``old_index``/``new_index`` the host); the sentences a fragment claims are excluded
+       from the host's own comparison. Unchanged paragraphs never host fragments;
+    5. classification: ``MODIFIED_MIN_SIMILARITY``..``MODIFIED_MAX_SIMILARITY`` is
+       ``modified``; above it the edit is trivial and dropped unless it is a material small
+       edit (module docstring), reported as its changed sentences; unmatched new paragraphs
        are ``added`` and unmatched old ones ``removed`` (verbatim fragments of a paragraph
        of the other filing excepted).
 
@@ -1492,13 +2125,18 @@ def _diff_paragraphs(
     matched_new: set[int] = set(exact)
     matched_old: set[int] = set(exact.values())
     _match_splits(old, new, matched_old, matched_new)
+    _match_scattered_splits(old, new, matched_old, matched_new)
+    # Unchanged paragraphs (exact / split / merge matches) must not host fragments: a new
+    # paragraph that reuses one sentence of an unchanged paragraph is added, not modified.
+    unchanged_old, unchanged_new = set(matched_old), set(matched_new)
     pairs = _match_fuzzy(old, new, matched_old, matched_new)
 
     old_sentences, new_sentences = _SentenceCache(old), _SentenceCache(new)
     old_claims: dict[int, set[int]] = {}
     new_claims: dict[int, set[int]] = {}
     left_new = [p for p in new if p.index not in matched_new and not _contained_elsewhere(p, old)]
-    splits = _match_fragments(left_new, old, old_sentences, old_claims)
+    split_hosts = [p for p in old if p.index not in unchanged_old]
+    splits = _match_fragments(left_new, split_hosts, old_sentences, old_claims)
     split_frags = {f.frag for f in splits}
     left_old = [
         p
@@ -1507,7 +2145,7 @@ def _diff_paragraphs(
         and p.index not in old_claims
         and not _contained_elsewhere(p, new)
     ]
-    merge_hosts = [p for p in new if p.index not in split_frags]
+    merge_hosts = [p for p in new if p.index not in split_frags and p.index not in unchanged_new]
     merges = _match_fragments(left_old, merge_hosts, new_sentences, new_claims)
     merge_frags = {f.frag for f in merges}
 
@@ -1520,6 +2158,7 @@ def _diff_paragraphs(
         old_text: str | None,
         new_text: str | None,
         sim: float = 0.0,
+        profile: _EditProfile | None = None,
     ) -> None:
         diff = _make_diff(
             section_name,
@@ -1530,9 +2169,28 @@ def _diff_paragraphs(
             new_text=new_text,
             sim=sim,
             compiled=compiled,
+            profile=profile,
         )
         position = (0, ni) if ni is not None else (1, oi if oi is not None else 0)
         ordered.append((position, diff))
+
+    def emit_modified(oi: int, ni: int, old_text: str, new_text: str, sim: float) -> None:
+        """``modified`` within the band; above it only a material small edit, reported as
+        its changed sentences."""
+        if sim <= MODIFIED_MAX_SIMILARITY:
+            emit("modified", oi, ni, old_text, new_text, sim)
+            return
+        profile = _edit_profile(old_text, new_text, compiled, detailed=True)
+        if profile.material and profile.old_window and profile.new_window:
+            emit(
+                "modified",
+                oi,
+                ni,
+                profile.old_window,
+                profile.new_window,
+                profile.window_similarity,
+                profile,
+            )
 
     for oi, ni, sim in pairs:
         old_text, new_text = old[oi].text, new[ni].text
@@ -1542,30 +2200,13 @@ def _diff_paragraphs(
             r_sim = _token_similarity(r_old_tokens, r_new_tokens)
             if r_sim >= sim and r_old_text and r_new_text:
                 old_text, new_text, sim = r_old_text, r_new_text, r_sim
-        if sim <= MODIFIED_MAX_SIMILARITY:
-            emit("modified", oi, ni, old_text, new_text, sim)
+        emit_modified(oi, ni, old_text, new_text, sim)
     for f in splits:
-        if f.sim <= MODIFIED_MAX_SIMILARITY:
-            window_text, _ = old_sentences.get(f.host).window(f.window)
-            emit(
-                "modified",
-                f.host,
-                f.frag,
-                old_text=window_text,
-                new_text=new[f.frag].text,
-                sim=f.sim,
-            )
+        window_text, _ = old_sentences.get(f.host).window(f.window)
+        emit_modified(f.host, f.frag, window_text, new[f.frag].text, f.sim)
     for f in merges:
-        if f.sim <= MODIFIED_MAX_SIMILARITY:
-            window_text, _ = new_sentences.get(f.host).window(f.window)
-            emit(
-                "modified",
-                f.frag,
-                f.host,
-                old_text=old[f.frag].text,
-                new_text=window_text,
-                sim=f.sim,
-            )
+        window_text, _ = new_sentences.get(f.host).window(f.window)
+        emit_modified(f.frag, f.host, old[f.frag].text, window_text, f.sim)
     for p in left_new:
         if p.index in split_frags:
             continue
@@ -1618,20 +2259,44 @@ def _rank_key(diff: ParagraphDiff) -> tuple[Any, ...]:
 
 
 def rank_and_cap(
-    diffs: Sequence[ParagraphDiff], max_diffs: int = DEFAULT_MAX_DIFFS
+    diffs: Sequence[ParagraphDiff],
+    max_diffs: int = DEFAULT_MAX_DIFFS,
+    *,
+    min_per_section: int = 0,
 ) -> list[ParagraphDiff]:
     """Sort by ``materiality_score`` (desc, stable) and keep at most ``max_diffs``.
 
     Ties break deterministically by canonical section order, change type (added, removed,
-    modified), then ``new_index`` and ``old_index``. ``max_diffs`` must be >= 0.
+    modified), then ``new_index`` and ``old_index``. With ``min_per_section`` > 0 each
+    section present in ``diffs`` first gets up to that many of its own best-ranked diffs
+    (sections in canonical order, while slots remain); the remaining slots go by global
+    rank. The kept list is always in global rank order, so "diff #N" numbering stays
+    ranked. ``max_diffs`` and ``min_per_section`` must be >= 0.
     """
     if max_diffs < 0:
         raise ValueError(f"max_diffs must be >= 0, got {max_diffs}")
-    return sorted(diffs, key=_rank_key)[:max_diffs]
+    if min_per_section < 0:
+        raise ValueError(f"min_per_section must be >= 0, got {min_per_section}")
+    ranked = sorted(diffs, key=_rank_key)
+    if min_per_section == 0 or len(ranked) <= max_diffs:
+        return ranked[:max_diffs]
+    by_section: dict[str, list[int]] = defaultdict(list)
+    for position, diff in enumerate(ranked):
+        by_section[diff.section_name].append(position)
+    keep: set[int] = set()
+    for name in sorted(by_section, key=_section_order):
+        for position in by_section[name][:min_per_section]:
+            if len(keep) < max_diffs:
+                keep.add(position)
+    for position in range(len(ranked)):
+        if len(keep) >= max_diffs:
+            break
+        keep.add(position)
+    return [ranked[position] for position in sorted(keep)]
 
 
-def _warning(code: str, message: str) -> AnalysisWarning:
-    return AnalysisWarning(source=_WARNING_SOURCE, code=code, message=message)
+def _warning(code: str, message: str, severity: WarningSeverity = "warning") -> AnalysisWarning:
+    return AnalysisWarning(source=_WARNING_SOURCE, code=code, message=message, severity=severity)
 
 
 def _describe(sections: FilingSections) -> str:
@@ -1641,6 +2306,46 @@ def _describe(sections: FilingSections) -> str:
 def _present(sections: FilingSections, name: str) -> bool:
     text = sections.sections.get(name)
     return isinstance(text, str) and bool(text.strip())
+
+
+_FOOTNOTE_MARKER_RE = re.compile(r"^(?:\(?[a-z0-9]{1,2}\)\s*)+")
+_LEADING_ARTICLE_RE = re.compile(r"^(?:a|an|the)\s+")
+
+
+def _dedupe_text(text: str | None) -> str:
+    if text is None:
+        return ""
+    key = " ".join(text.casefold().split())
+    key = _FOOTNOTE_MARKER_RE.sub("", key)
+    return _LEADING_ARTICLE_RE.sub("", key)
+
+
+def _dedupe(diffs: Sequence[ParagraphDiff]) -> tuple[list[ParagraphDiff], int]:
+    """Collapse diffs of one section with the same change type and text (ignoring case,
+    leading footnote markers such as "(b)" and a leading article); the best-ranked copy is
+    kept. Returns the kept diffs (in input order) and the number collapsed."""
+    best: dict[tuple[str, str, str, str], ParagraphDiff] = {}
+    for diff in sorted(diffs, key=_rank_key):
+        key = (
+            diff.section_name,
+            diff.change_type,
+            _dedupe_text(diff.old_text),
+            _dedupe_text(diff.new_text),
+        )
+        best.setdefault(key, diff)
+    kept_ids = {id(d) for d in best.values()}
+    kept = [d for d in diffs if id(d) in kept_ids]
+    return kept, len(diffs) - len(kept)
+
+
+def _down_weight(diffs: Sequence[ParagraphDiff], factor: float) -> list[ParagraphDiff]:
+    """Scale the materiality of added / removed diffs (modified ones are real edits)."""
+    return [
+        d.model_copy(update={"materiality_score": round(d.materiality_score * factor, 4)})
+        if d.change_type in ("added", "removed")
+        else d
+        for d in diffs
+    ]
 
 
 def build_filing_diff(
@@ -1654,23 +2359,37 @@ def build_filing_diff(
     transcript_text: str | None = None,
 ) -> FilingDiffResult:
     """Diff every canonical section present in both filings; record the rest in
-    ``sections_missing``. ``diff_counts``/``topic_counts``/``total_diffs_before_cap`` describe
-    the full (uncapped) set; ``diffs`` is the ranked, capped list. With ``prior=None`` the
-    result has no diffs and a warning.
+    ``sections_missing``. ``diff_counts``/``section_counts``/``topic_counts``/
+    ``total_diffs_before_cap`` describe the full (uncapped) set; ``diffs`` is the ranked,
+    capped list. With ``prior=None`` the result has no diffs and a warning.
 
-    Details: ``diff_counts`` always has ``added``/``removed``/``modified`` keys and
-    ``topic_counts`` every radar topic (zeros included). Each section missing from either
-    filing gets a ``section_missing`` warning; a section whose paragraph count differs by
-    10x or more gets ``section_size_mismatch`` (e.g. full risk factors vs a "no material
-    changes" stub); an unexpected failure diffing one section is recorded as
-    ``section_diff_failed`` instead of aborting. With ``prior=None`` every canonical section
-    is listed in ``sections_missing`` and a single ``no_prior_filing`` warning is recorded.
+    Details:
+
+    * Duplicates - diffs of one section with the same change type and text, e.g. the same
+      footnote under markers (b)..(e) - are collapsed to their best-ranked copy *before*
+      counting (``duplicate_diffs_collapsed`` info note), so ``total_diffs_before_cap`` ==
+      ``sum(diff_counts.values())`` == the sum of every ``section_counts`` entry, and
+      ``len(diffs) == min(max_diffs, total_diffs_before_cap)``.
+    * ``diff_counts`` always has ``added``/``removed``/``modified`` keys, ``section_counts``
+      every compared section with all three keys, and ``topic_counts`` every radar topic
+      (zeros included).
+    * Each section missing from either filing gets a ``section_missing`` warning. A section
+      whose paragraph count differs by 10x or more gets ``section_size_mismatch`` (e.g. full
+      risk factors vs a "no material changes" stub) and its added/removed diffs are
+      down-weighted by ``SIZE_MISMATCH_FACTOR``. An unexpected failure diffing one section is
+      recorded as ``section_diff_failed`` instead of aborting. With ``prior=None`` every
+      canonical section is listed in ``sections_missing`` and a single ``no_prior_filing``
+      warning is recorded.
+    * The cap reserves ``int(max_diffs * SECTION_FLOOR_SHARE / len(sections_compared))``
+      slots for each compared section (``rank_and_cap(min_per_section=...)``), so one noisy
+      section cannot crowd the others out; the kept diffs stay in global rank order.
+
     The 8-K and transcript texts are passed through unchanged.
     """
     if max_diffs < 0:
         raise ValueError(f"max_diffs must be >= 0, got {max_diffs}")
     compiled = _compiled_radar(radar)
-    topics = [topic for topic, _ in compiled]
+    topics = [topic.name for topic in compiled]
     warnings: list[AnalysisWarning] = []
     sections_compared: list[str] = []
     sections_missing: list[str] = []
@@ -1711,38 +2430,57 @@ def build_filing_diff(
                 old_paragraphs = split_paragraphs(prior.sections[name])
                 new_paragraphs = split_paragraphs(current.sections[name])
                 section_diffs = _diff_paragraphs(name, old_paragraphs, new_paragraphs, compiled)
-            except Exception as exc:  # degrade to a warning; never lose the whole bundle
+            except Exception:  # degrade to a warning; never lose the whole bundle
                 logger.exception("diffing section %r failed", name)
                 warnings.append(
                     _warning(
                         "section_diff_failed",
-                        f"Diffing section '{name}' failed ({type(exc).__name__}: {exc}); "
-                        "no diffs recorded for it.",
+                        f"Comparing the '{name}' section failed unexpectedly, so no changes "
+                        "are reported for it.",
                     )
                 )
                 continue
-            all_diffs.extend(section_diffs)
             mismatch = _size_mismatch(name, len(old_paragraphs), len(new_paragraphs))
             if mismatch:
                 warnings.append(_warning("section_size_mismatch", mismatch))
+                section_diffs = _down_weight(section_diffs, SIZE_MISMATCH_FACTOR)
+            all_diffs.extend(section_diffs)
 
-    diff_counts = {change: 0 for change in ("added", "removed", "modified")}
+    all_diffs, collapsed = _dedupe(all_diffs)
+    if collapsed:
+        warnings.append(
+            _warning(
+                "duplicate_diffs_collapsed",
+                f"{collapsed} repeated change(s) with identical wording (for example the same "
+                "footnote under different markers) were counted and listed once.",
+                severity="info",
+            )
+        )
+
+    diff_counts = {change: 0 for change in _CHANGE_TYPES}
+    section_counts = {name: dict.fromkeys(_CHANGE_TYPES, 0) for name in sections_compared}
     topic_counts = dict.fromkeys(topics, 0)
     for diff in all_diffs:
         diff_counts[diff.change_type] += 1
+        section_counts.setdefault(diff.section_name, dict.fromkeys(_CHANGE_TYPES, 0))
+        section_counts[diff.section_name][diff.change_type] += 1
         for topic in diff.flagged_topics:
             if topic in topic_counts:
                 topic_counts[topic] += 1
 
+    floor = (
+        int(max_diffs * SECTION_FLOOR_SHARE / len(sections_compared)) if sections_compared else 0
+    )
     return FilingDiffResult(
         comparison=comparison,
         current_filing=current.filing,
         prior_filing=prior.filing if prior is not None else None,
         sections_compared=sections_compared,
         sections_missing=sections_missing,
-        diffs=rank_and_cap(all_diffs, max_diffs),
+        diffs=rank_and_cap(all_diffs, max_diffs, min_per_section=floor),
         diff_counts=diff_counts,
         total_diffs_before_cap=len(all_diffs),
+        section_counts=section_counts,
         topic_counts=topic_counts,
         earnings_release_8k_text=earnings_release_text,
         transcript_text=transcript_text,
@@ -1756,6 +2494,7 @@ def _size_mismatch(name: str, n_old: int, n_new: int) -> str | None:
         return (
             f"Section '{name}' has {n_new} comparable paragraphs in the current filing vs "
             f"{n_old} in the prior one; many added/removed diffs may reflect a format change "
-            "(e.g. risk factors incorporated by reference) rather than new or dropped language."
+            "(e.g. risk factors incorporated by reference) rather than new or dropped "
+            "language, so they were down-weighted in the ranking."
         )
     return None

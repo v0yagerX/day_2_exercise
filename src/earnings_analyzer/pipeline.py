@@ -26,6 +26,17 @@ from earnings_analyzer.models import (
 
 logger = logging.getLogger(__name__)
 
+#: Fetcher warning codes that already explain a missing or untrusted fiscal-period label; when
+#: one is present the pipeline does not add its own ``fiscal_period_label_missing``.
+FISCAL_LABEL_EXPLAINED_CODES = frozenset(
+    {
+        "fiscal_period_label_unverified",
+        "fiscal_period_label_conflict",
+        "fiscal_period_label_inconsistent",
+        "statement_columns_stale",
+    }
+)
+
 
 def period_basis_for_form(form: str) -> PeriodBasis:
     """``"annual"`` for 10-K / 10-K/A (and other ``10-K*`` forms), else ``"quarterly"``."""
@@ -70,24 +81,31 @@ def assemble_bundle(
         own.append(
             _pipeline_warning(
                 "form_mismatch",
-                f"Fetch result form {fetch.form!r} differs from the current filing's form "
-                f"{form!r}; the filing's form is used.",
+                f"The fetched form {fetch.form} differs from the current filing's form {form}; "
+                "the filing's form is used.",
             )
         )
     basis = period_basis_for_form(form)
     current_period = current_ref.fiscal_period_label
-    if current_period is None:
-        own.append(
-            _pipeline_warning(
-                "fiscal_period_label_missing",
-                f"The current {form} has no fiscal-period label; metrics use the newest "
-                "statement period available.",
-            )
-        )
 
     financials = metrics.summarize_statements(
         fetch.statements, period_basis=basis, current_period=current_period
     )
+    explained = any(w.code in FISCAL_LABEL_EXPLAINED_CODES for w in fetch.warnings)
+    if current_period is None and not explained:
+        used = financials.current_period
+        own.append(
+            _pipeline_warning(
+                "fiscal_period_label_missing",
+                f"The current {form} has no fiscal-period label; "
+                + (
+                    f"metrics use the newest statement period available ({used}), which may "
+                    "be an earlier period than the filing."
+                    if used
+                    else "no statement period could be matched, so current-period metrics are n/a."
+                ),
+            )
+        )
 
     release_text = fetch.earnings_release.text if fetch.earnings_release is not None else None
     transcript_text = fetch.transcript.text if fetch.transcript is not None else None
@@ -134,6 +152,13 @@ def assemble_bundle(
             fetch.earnings_release.filing if fetch.earnings_release is not None else None
         ),
         transcript_path=fetch.transcript.path if fetch.transcript is not None else None,
+        earnings_release_exhibit=(
+            fetch.earnings_release.exhibit if fetch.earnings_release is not None else None
+        ),
+        earnings_release_truncated=(
+            fetch.earnings_release.truncated if fetch.earnings_release is not None else False
+        ),
+        transcript_truncated=fetch.transcript.truncated if fetch.transcript is not None else False,
         radar_topics=list(radar) if radar is not None else list(DEFAULT_RADAR_TOPICS),
         max_diffs=max_diffs,
     )

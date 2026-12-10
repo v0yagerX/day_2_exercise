@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
+import string
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
@@ -13,6 +17,7 @@ from earnings_analyzer.models import (
     QUALITATIVE_CLOSE_MARKER,
     QUALITATIVE_SECTIONS,
     AnalysisBundle,
+    AnalysisWarning,
     MetricValue,
     qualitative_open_marker,
 )
@@ -358,15 +363,48 @@ def test_filing_diff_summary_sequential_and_yoy(memo: str) -> None:
     assert "### Year-over-Year: Q3 2026 vs Q3 2025" in diff
     assert f"({PRIOR_10Q.sec_url})" in diff and f"({PRIOR_YEAR_10Q.sec_url})" in diff
     sequential = section(memo, "### Sequential: Q3 2026 vs Q2 2026")
+    # exact per-section counts before the cap (section_counts) + retained per section
+    assert "| Section | Added | Removed | Modified | Retained |" in sequential
+    assert "| Risk Factors | 4 | 2 | 2 | 6 |" in sequential
+    assert "| MD&A | 2 | 2 | 5 | 6 |" in sequential
+    assert "| Total | 6 | 4 | 7 | 12 |" in sequential
+    assert "(retained)" not in sequential
+    assert "count every change before the cap; Retained = diffs kept in the bundle" in sequential
+    assert "Diffs: 17 before cap, 12 retained." in sequential
+    assert "8-K earnings release text: included in the bundle" in sequential
+    yoy = section(memo, "### Year-over-Year: Q3 2026 vs Q3 2025")
+    assert "| Risk Factors | 0 | 1 | 1 | 2 |" in yoy
+    assert "| MD&A | 2 | 0 | 0 | 2 |" in yoy
+    assert "| Total | 2 | 1 | 1 | 4 |" in yoy
+    assert "8-K earnings release text" not in yoy
+
+
+def test_diff_counts_fall_back_to_retained_rows_without_section_counts() -> None:
+    bundle = make_bundle()
+    legacy = bundle.filing_diff.model_copy(update={"section_counts": {}})
+    memo = rs.render_memo(bundle.model_copy(update={"filing_diff": legacy}))
+    sequential = section(memo, "### Sequential: Q3 2026 vs Q2 2026")
     assert "| Section | Added | Removed | Modified |" in sequential
     assert "| Risk Factors (retained) | 3 | 2 | 1 |" in sequential
     assert "| MD&A (retained) | 2 | 1 | 3 |" in sequential
     assert "| All sections, before cap | 6 | 4 | 7 |" in sequential
-    assert "Diffs: 17 before cap, 12 retained." in sequential
-    assert "8-K earnings release text: included in the bundle" in sequential
-    yoy = section(memo, "### Year-over-Year: Q3 2026 vs Q3 2025")
-    assert "| Total | 2 | 1 | 1 |" in yoy
-    assert "8-K earnings release text" not in yoy
+    assert "Retained |" not in sequential
+
+
+def test_section_counts_list_sections_outside_sections_compared() -> None:
+    bundle = make_bundle()
+    counts = {**bundle.filing_diff.section_counts, "Legal Proceedings": {"added": 1}}
+    diff = bundle.filing_diff.model_copy(update={"section_counts": counts})
+    memo = rs.render_memo(bundle.model_copy(update={"filing_diff": diff}))
+    sequential = section(memo, "### Sequential: Q3 2026 vs Q2 2026")
+    assert "| Legal Proceedings | 1 | n/a | n/a | 0 |" in sequential  # missing keys -> n/a
+    rows = [r for r in tables(sequential)[0][2:]]
+    assert [split_cells(r)[0].strip() for r in rows] == [
+        "Risk Factors",
+        "MD&A",
+        "Legal Proceedings",
+        "Total",
+    ]
 
 
 def test_radar_table_sorted_desc_without_zero_topics(memo: str) -> None:
@@ -416,12 +454,48 @@ def test_diff_without_prior_filing() -> None:
 
 def test_data_warnings_bullets_and_empty_case(memo: str) -> None:
     warnings = section(memo, "## Data Warnings")
-    bullets = [line for line in warnings.splitlines() if line.startswith("- ")]
-    assert len(bullets) == 3
+    gaps, _, notes = warnings.partition("**Notes**")
+    bullets = [line for line in gaps.splitlines() if line.startswith("- ")]
+    assert len(bullets) == 2  # severity == "warning" only
     assert bullets[0].startswith("- **fetcher/fiscal_period_label_unverified**: ")
-    assert "41 paragraphs vs 3 in the prior filing (prior 10-Q" in bullets[2]  # newline collapsed
+    assert "41 paragraphs vs 3 in the prior filing (prior 10-Q" in bullets[1]  # newline collapsed
+    # the benign info item (no dividends) is a separate, short note
+    assert notes.startswith(" (informational, no data gap):")
+    note_bullets = [line for line in notes.splitlines() if line.startswith("- ")]
+    assert note_bullets == [
+        "- **metrics/missing_line_item**: Dividends paid not reported for Q3 2026, Q2 2026, "
+        "Q3 2025; shown as n/a."
+    ]
     empty = rs.render_memo(make_bundle(with_warnings=False))
     assert section(empty, "## Data Warnings").strip().endswith("None.")
+
+
+def test_data_warnings_group_repeated_info_notes() -> None:
+    cache_notes = [
+        AnalysisWarning(
+            source="fetcher",
+            code="cache_write_failed",
+            message=f"Could not write cache file /proc/nocache/AMD/{n}.json: read-only.",
+            severity="info",
+        )
+        for n in range(4)
+    ]
+    no_transcript = AnalysisWarning(
+        source="fetcher",
+        code="transcript_not_found",
+        message="No transcript supplied.",
+        severity="info",
+    )
+    bundle = make_bundle(with_warnings=False)
+    memo = rs.render_memo(bundle.model_copy(update={"warnings": [*cache_notes, no_transcript]}))
+    warnings = section(memo, "## Data Warnings")
+    assert warnings.startswith("## Data Warnings\n\nNone.\n\n**Notes**")  # no data gaps
+    bullets = [line for line in warnings.splitlines() if line.startswith("- ")]
+    assert bullets == [
+        "- **fetcher/cache_write_failed**: Could not write cache file /proc/nocache/AMD/0.json: "
+        "read-only. (and 3 more like this in the bundle's warnings)",
+        "- **fetcher/transcript_not_found**: No transcript supplied.",
+    ]
 
 
 def test_methodology_uses_model_thresholds(memo: str) -> None:
@@ -495,10 +569,21 @@ def _fill_section(memo: str, section_id: str, text: str) -> str:
     return memo.replace(block, text)
 
 
-def test_write_artifacts_keeps_filled_memo_unless_forced(
+def _fill_all(memo: str) -> str:
+    for section_id in SECTION_IDS:
+        memo = _fill_section(memo, section_id, f"- Analysis for {section_id} citing (diff #7).")
+    return memo
+
+
+def _with_meta(bundle: AnalysisBundle, **update: object) -> AnalysisBundle:
+    return bundle.model_copy(update={"metadata": bundle.metadata.model_copy(update=update)})
+
+
+def test_write_artifacts_keeps_filled_memo_and_its_bundle_on_same_input_rebuild(
     tmp_path: Path, bundle: AnalysisBundle
 ) -> None:
     artifacts = rs.write_artifacts(bundle, tmp_path)
+    assert artifacts.memo_preserved is False
     filled = _fill_section(
         artifacts.memo_path.read_text(encoding="utf-8"),
         "executive_verdict",
@@ -506,17 +591,123 @@ def test_write_artifacts_keeps_filled_memo_unless_forced(
     )
     artifacts.memo_path.write_text(filled, encoding="utf-8")
     assert rs.memo_has_analysis(artifacts.memo_path)
+    bundle_bytes = artifacts.bundle_path.read_bytes()
 
-    newer = bundle.model_copy(
-        update={"metadata": bundle.metadata.model_copy(update={"tool_version": "9.9.9"})}
+    # Same inputs, later run: only the volatile header fields differ.
+    rerun = _with_meta(
+        bundle, generated_at=datetime(2026, 11, 6, 9, 0, tzinfo=UTC), tool_version="9.9.9"
     )
-    rs.write_artifacts(newer, tmp_path)
+    result = rs.write_artifacts(rerun, tmp_path)
+    assert result.memo_preserved is True
+    assert (result.bundle_path, result.memo_path) == (artifacts.bundle_path, artifacts.memo_path)
     assert artifacts.memo_path.read_text(encoding="utf-8") == filled  # untouched
-    rewritten = AnalysisBundle.model_validate_json(artifacts.bundle_path.read_text("utf-8"))
-    assert rewritten.metadata.tool_version == "9.9.9"  # bundle always refreshed
+    assert artifacts.bundle_path.read_bytes() == bundle_bytes  # the memo's own bundle is kept
 
-    rs.write_artifacts(newer, tmp_path, force=True)
-    assert artifacts.memo_path.read_text(encoding="utf-8") == rs.render_memo(newer)
+    forced = rs.write_artifacts(rerun, tmp_path, force=True)
+    assert forced.memo_preserved is False
+    assert artifacts.memo_path.read_text(encoding="utf-8") == rs.render_memo(rerun)
+    assert AnalysisBundle.model_validate_json(artifacts.bundle_path.read_text("utf-8")) == rerun
+
+
+def test_write_artifacts_refuses_to_desync_filled_memo_from_new_bundle(
+    tmp_path: Path, bundle: AnalysisBundle
+) -> None:
+    """RPT-2: a rebuild with --max-diffs 5 must not rewrite the bundle under a filled memo."""
+    artifacts = rs.write_artifacts(bundle, tmp_path)
+    filled = _fill_all(artifacts.memo_path.read_text(encoding="utf-8"))
+    artifacts.memo_path.write_text(filled, encoding="utf-8")
+    bundle_bytes = artifacts.bundle_path.read_bytes()
+
+    capped = bundle.model_copy(
+        update={
+            "metadata": bundle.metadata.model_copy(update={"max_diffs": 5}),
+            "filing_diff": bundle.filing_diff.model_copy(
+                update={"diffs": bundle.filing_diff.diffs[:5]}
+            ),
+        }
+    )
+    with pytest.raises(rs.StaleMemoError) as excinfo:
+        rs.write_artifacts(capped, tmp_path)
+    error = excinfo.value
+    assert error.memo_path == artifacts.memo_path
+    assert any("17 before cap, 5 retained" in line for line in error.changed_lines)
+    assert any("capped at 5 per comparison" in line for line in error.changed_lines)
+    assert all("Generated:" not in line for line in error.changed_lines)
+    assert "None" not in str(error) and "Traceback" not in str(error)
+    assert artifacts.bundle_path.read_bytes() == bundle_bytes  # nothing written
+    assert artifacts.memo_path.read_text(encoding="utf-8") == filled
+
+    rs.write_artifacts(capped, tmp_path, force=True)  # the explicit way out
+    assert artifacts.memo_path.read_text(encoding="utf-8") == rs.render_memo(capped)
+
+
+def test_write_artifacts_writes_new_bundle_when_memo_matches_it(
+    tmp_path: Path, bundle: AnalysisBundle
+) -> None:
+    """The memo matches the rebuilt bundle but the bundle file is gone (or differs): write it."""
+    artifacts = rs.write_artifacts(bundle, tmp_path)
+    filled = _fill_all(artifacts.memo_path.read_text(encoding="utf-8"))
+    artifacts.memo_path.write_text(filled, encoding="utf-8")
+    artifacts.bundle_path.unlink()
+    result = rs.write_artifacts(bundle, tmp_path)
+    assert result.memo_preserved is True
+    assert AnalysisBundle.model_validate_json(artifacts.bundle_path.read_text("utf-8")) == bundle
+    assert artifacts.memo_path.read_text(encoding="utf-8") == filled
+
+    # A bundle on disk that the memo was NOT written from is replaced by the matching one.
+    other = _with_meta(bundle, max_diffs=99)
+    artifacts.bundle_path.write_text(rs.bundle_to_json(other), encoding="utf-8")
+    rs.write_artifacts(bundle, tmp_path)
+    assert AnalysisBundle.model_validate_json(artifacts.bundle_path.read_text("utf-8")) == bundle
+
+
+def test_write_artifacts_tolerates_unreadable_previous_bundle(
+    tmp_path: Path, bundle: AnalysisBundle
+) -> None:
+    artifacts = rs.write_artifacts(bundle, tmp_path)
+    filled = _fill_all(artifacts.memo_path.read_text(encoding="utf-8"))
+    artifacts.memo_path.write_text(filled, encoding="utf-8")
+    artifacts.bundle_path.write_text("{not json", encoding="utf-8")
+    assert rs.write_artifacts(bundle, tmp_path).memo_preserved is True
+    assert AnalysisBundle.model_validate_json(artifacts.bundle_path.read_text("utf-8")) == bundle
+    artifacts.bundle_path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(rs.StaleMemoError):
+        rs.write_artifacts(_with_meta(bundle, max_diffs=5), tmp_path)
+    assert artifacts.bundle_path.read_text(encoding="utf-8") == "{not json"
+
+
+def test_write_artifacts_keeps_memo_after_format_only_tool_upgrade(
+    tmp_path: Path, bundle: AnalysisBundle
+) -> None:
+    """Old code rendered the memo differently, but the bundle data is unchanged: keep both."""
+    artifacts = rs.write_artifacts(bundle, tmp_path)
+    old_style = artifacts.memo_path.read_text(encoding="utf-8").replace(
+        "| Prior 10-Q (sequential) |", "| Prior quarter (sequential) |"
+    )
+    artifacts.memo_path.write_text(_fill_all(old_style), encoding="utf-8")
+    bundle_bytes = artifacts.bundle_path.read_bytes()
+    assert rs.write_artifacts(bundle, tmp_path).memo_preserved is True
+    assert artifacts.bundle_path.read_bytes() == bundle_bytes
+
+
+def test_generated_segments_and_changed_lines(bundle: AnalysisBundle) -> None:
+    memo = rs.render_memo(bundle)
+    segments = rs.generated_segments(memo)
+    assert len(segments) == len(SECTION_IDS) + 1  # text around the six blocks
+    assert segments[0].startswith("# ADVANCED MICRO DEVICES INC (AMD)")
+    assert segments[0].endswith("## 1. Executive Verdict")
+    assert segments[3] == "## 4. KPI & Guidance Watch"
+    assert segments[-1].startswith("## Data Warnings")
+    assert all("CLAUDE_QUALITATIVE_SECTION" not in s for s in segments)
+    assert all("**Generated:**" not in s and "**Tool:**" not in s for s in segments)
+    later = _with_meta(bundle, generated_at=datetime(2027, 1, 1, tzinfo=UTC))
+    assert rs.generated_segments(rs.render_memo(later)) == segments
+    # filled or pending, a memo rendered from the same bundle has no changed lines
+    assert rs.changed_generated_lines(memo, bundle) == []
+    assert rs.changed_generated_lines(_fill_all(memo), later) == []
+    capped = _with_meta(bundle, max_diffs=5)
+    changed = rs.changed_generated_lines(_fill_all(memo), capped)
+    assert len(changed) == 1 and "capped at 5 per comparison" in changed[0]
 
 
 def test_write_artifacts_regenerates_pristine_memo(tmp_path: Path, bundle: AnalysisBundle) -> None:
@@ -567,3 +758,254 @@ def test_memo_has_analysis(tmp_path: Path, memo: str) -> None:
     assert not rs.memo_has_analysis(path)  # blank
     path.write_text("# Finished memo without any markers\n", encoding="utf-8")
     assert rs.memo_has_analysis(path)
+
+
+# ---------------------------------------------------------------------------
+# Fiscal period header (RPT-1)
+# ---------------------------------------------------------------------------
+
+
+def _unlabeled(bundle: AnalysisBundle, *, column: str | None) -> AnalysisBundle:
+    """UROY-like: the filing (period ended 2026-10-31) has no verified label and metrics fell
+    back to an older statement column."""
+    current = bundle.metadata.current_filing.model_copy(
+        update={"fiscal_period_label": None, "period_of_report": date(2026, 10, 31)}
+    )
+    financials = bundle.financials.model_copy(update={"current_period": column})
+    return bundle.model_copy(
+        update={
+            "metadata": bundle.metadata.model_copy(update={"current_filing": current}),
+            "financials": financials,
+        }
+    )
+
+
+def test_header_never_pairs_fallback_column_with_filing_period_end() -> None:
+    bundle = _unlabeled(make_bundle(), column="Q1 2027")
+    memo = rs.render_memo(bundle)
+    meta_line = memo.splitlines()[2]
+    assert meta_line.startswith(
+        "**Fiscal period:** unverified (period ended 2026-10-31; metrics use statement column "
+        "Q1 2027, see Data Warnings) · **Filed:** 2026-11-04"
+    )
+    assert "Q1 2027 (period ended 2026-10-31)" not in memo
+    metrics = section(memo, "## Key Metrics")
+    assert (
+        "**Caution:** the filing's fiscal period could not be verified against the statement "
+        "columns, so these figures are for statement column Q1 2027, the newest available"
+    ) in metrics
+    assert BAD_TOKEN_RE.search(memo) is None
+
+
+def test_header_without_label_or_metrics_column() -> None:
+    memo = rs.render_memo(_unlabeled(make_bundle(), column=None))
+    assert memo.splitlines()[2].startswith("**Fiscal period:** n/a (period ended 2026-10-31) · ")
+    assert "**Caution:**" not in memo
+
+
+def test_key_metrics_caution_when_column_differs_from_label() -> None:
+    bundle = make_bundle()
+    financials = bundle.financials.model_copy(update={"current_period": "Q2 2026"})
+    memo = rs.render_memo(bundle.model_copy(update={"financials": financials}))
+    assert memo.splitlines()[2].startswith("**Fiscal period:** Q3 2026 (period ended 2026-09-26)")
+    assert (
+        "**Caution:** these figures are for statement column Q2 2026, not the filing's fiscal "
+        "period Q3 2026 (see Data Warnings)."
+    ) in section(memo, "## Key Metrics")
+
+
+def test_verified_label_has_no_caution(memo: str) -> None:
+    assert "**Caution:**" not in memo
+    assert rs.metrics_period_caveat(make_bundle()) is None
+
+
+# ---------------------------------------------------------------------------
+# Source filings: exhibit, truncation, sequential comparator (FET-8 / metadata)
+# ---------------------------------------------------------------------------
+
+
+def test_source_filings_show_release_exhibit_and_text_status(memo: str) -> None:
+    sources = section(memo, "## Source Filings")
+    assert "| Prior 10-Q (sequential) | 10-Q | Q2 2026 (ended 2026-06-27) |" in sources
+    assert "Prior quarter (sequential)" not in sources
+    assert "- Earnings release text: exhibit EX-99.1; complete (119 characters in the bundle)." in (
+        sources
+    )
+    assert "- Call transcript text: complete (83 characters in the bundle)." in sources
+    assert "two quarters back" not in memo
+
+
+def test_source_filings_mark_truncated_texts_and_body_fallback() -> None:
+    bundle = make_bundle()
+    meta = bundle.metadata.model_copy(
+        update={
+            "earnings_release_exhibit": None,
+            "earnings_release_truncated": True,
+            "transcript_truncated": True,
+        }
+    )
+    body = AnalysisWarning(
+        source="fetcher",
+        code="earnings_release_exhibit_missing",
+        message="No EX-99 exhibit found; the 8-K body text is used.",
+    )
+    memo = rs.render_memo(
+        bundle.model_copy(update={"metadata": meta, "warnings": [*bundle.warnings, body]})
+    )
+    sources = section(memo, "## Source Filings")
+    assert (
+        "- Earnings release text: the 8-K body (no EX-99 exhibit found); truncated for size "
+        "(119 characters in the bundle)."
+    ) in sources
+    assert "- Call transcript text: truncated for size (83 characters in the bundle)." in sources
+    sequential = section(memo, "### Sequential: Q3 2026 vs Q2 2026")
+    assert (
+        "8-K earnings release text: included in the bundle (119 characters; truncated for "
+        "size). Call transcript: included in the bundle (83 characters; truncated for size)."
+    ) in sequential
+    # a bundle from before the exhibit was recorded says so instead of guessing
+    legacy = rs.render_memo(bundle.model_copy(update={"metadata": meta}))
+    assert "- Earnings release text: source exhibit not recorded;" in legacy
+
+
+def test_source_filings_without_release_or_transcript_have_no_text_notes() -> None:
+    memo = rs.render_memo(make_bundle(with_release=False, with_transcript=False))
+    sources = section(memo, "## Source Filings")
+    assert "Earnings release text:" not in sources and "Call transcript text:" not in sources
+    assert "8-K earnings release text: not available. Call transcript: not provided." in memo
+
+
+def _q1_after_q3(bundle: AnalysisBundle) -> AnalysisBundle:
+    """MSFT-like fiscal Q1 10-Q whose sequential comparator is the Q3 10-Q."""
+    current = bundle.metadata.current_filing.model_copy(
+        update={"fiscal_period_label": "Q1 2027", "period_of_report": date(2026, 9, 30)}
+    )
+    prior = PRIOR_10Q.model_copy(
+        update={
+            "fiscal_period_label": "Q3 2026",
+            "period_of_report": date(2026, 3, 31),
+            "filing_date": date(2026, 4, 29),
+        }
+    )
+    meta = bundle.metadata.model_copy(
+        update={"current_filing": current, "prior_sequential_filing": prior}
+    )
+    return bundle.model_copy(update={"metadata": meta})
+
+
+def test_sequential_comparator_two_quarters_back_is_explained() -> None:
+    bundle = _q1_after_q3(make_bundle())
+    assert rs.sequential_spans_annual_report(bundle)
+    memo = rs.render_memo(bundle)
+    sources = section(memo, "## Source Filings")
+    assert "| Prior 10-Q (sequential) | 10-Q | Q3 2026 (ended 2026-03-31) |" in sources
+    note = (
+        "The sequential comparator is the prior 10-Q (Q3 2026, ended 2026-03-31), two quarters "
+        "back: the annual report (10-K) filed in between is not diffed, so `removed` paragraphs "
+        "may have moved into the 10-K or been updated there"
+    )
+    assert f"- {note}" in sources
+    assert f"**Note:** {note}" in section(memo, "## Filing Diff Summary")
+
+
+def test_sequential_spans_annual_report_from_fetcher_warning() -> None:
+    bundle = make_bundle()
+    assert not rs.sequential_spans_annual_report(bundle)
+    spans = AnalysisWarning(
+        source="fetcher",
+        code="sequential_spans_annual_report",
+        message="The sequential narrative diff compares against the 10-Q two quarters back.",
+        severity="info",
+    )
+    flagged = bundle.model_copy(update={"warnings": [*bundle.warnings, spans]})
+    assert rs.sequential_spans_annual_report(flagged)
+    assert "two quarters back: the annual report (10-K)" in rs.render_memo(flagged)
+    assert not rs.sequential_spans_annual_report(make_bundle("10-K"))
+
+
+# ---------------------------------------------------------------------------
+# Escaping, paths and file permissions (RPT-5 / RPT-6)
+# ---------------------------------------------------------------------------
+
+
+def _cells_python_markdown(line: str) -> list[str]:
+    """Python-Markdown's splitter: consume ``\\x`` escape pairs, split on bare ``|``."""
+    cells, current, i = [], "", 0
+    body = line.strip()[1:-1]
+    while i < len(body):
+        if body[i] == "\\" and i + 1 < len(body):
+            current += body[i : i + 2]
+            i += 2
+            continue
+        if body[i] == "|":
+            cells.append(current)
+            current = ""
+        else:
+            current += body[i]
+        i += 1
+    return [*cells, current]
+
+
+def _cells_cmark_gfm(line: str) -> list[str]:
+    """cmark-gfm's splitter: only ``\\|`` is an escaped pipe; other backslashes are text."""
+    cells, current, i = [], "", 0
+    body = line.strip()[1:-1]
+    while i < len(body):
+        if body.startswith("\\|", i):
+            current += "\\|"
+            i += 2
+            continue
+        if body[i] == "|":
+            cells.append(current)
+            current = ""
+        else:
+            current += body[i]
+        i += 1
+    return [*cells, current]
+
+
+def _visible(cell: str) -> str:
+    """Rendered text of a cell: ``\\|`` -> ``|`` (table pass), then CommonMark backslash
+    escapes (only before ASCII punctuation, e.g. ``\\\\`` -> ``\\``)."""
+    punctuation = re.escape(string.punctuation)
+    return re.sub(rf"\\([{punctuation}])", r"\1", cell.replace("\\|", "|")).strip()
+
+
+@pytest.mark.parametrize(
+    ("text", "visible"),
+    [
+        (r"see the table A \| B here", r"see the table A \| B here"),
+        ("a | b", "a | b"),
+        (r"double \\| pipe", r"double \\| pipe"),
+        (r"C:\path\file", r"C:\path\file"),
+    ],
+)
+def test_cell_escaping_is_renderer_independent(text: str, visible: str) -> None:
+    row = rs.render_markdown_table(["a", "b"], [[text, "z"]]).splitlines()[2]
+    for splitter in (_cells_python_markdown, _cells_cmark_gfm):
+        cells = splitter(row)
+        assert len(cells) == 2, (splitter.__name__, row)
+        assert _visible(cells[0]) == visible
+        assert cells[1].strip() == "z"
+
+
+def test_artifact_paths_use_windows_safe_ticker_folder(tmp_path: Path) -> None:
+    for ticker, folder in (("CON", "_CON"), ("con.a", "_CON.A"), ("BRK-B", "BRK-B")):
+        bundle = _with_meta(make_bundle(), ticker=ticker)
+        paths = rs.artifact_paths(bundle, tmp_path)
+        assert paths.memo_path == tmp_path / folder / "2026-11-04_10-Q_memo.md"
+        assert paths.bundle_path.parent == tmp_path / folder
+
+
+@pytest.mark.parametrize(("umask", "mode"), [(0o022, 0o644), (0o077, 0o600), (0o002, 0o664)])
+def test_written_files_respect_umask(
+    tmp_path: Path, bundle: AnalysisBundle, umask: int, mode: int
+) -> None:
+    old = os.umask(umask)
+    try:
+        artifacts = rs.write_artifacts(bundle, tmp_path)
+    finally:
+        os.umask(old)
+    assert os.umask(old) == old  # the writer restored the process umask
+    for path in (artifacts.bundle_path, artifacts.memo_path):
+        assert stat.S_IMODE(path.stat().st_mode) == mode, path

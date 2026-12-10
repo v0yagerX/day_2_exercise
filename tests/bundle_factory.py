@@ -368,6 +368,7 @@ METRICS_WARNING = AnalysisWarning(
     source="metrics",
     code="missing_line_item",
     message="Dividends paid not reported for Q3 2026, Q2 2026, Q3 2025; shown as n/a.",
+    severity="info",  # benign: AMD pays no dividend
 )
 FETCHER_WARNING = AnalysisWarning(
     source="fetcher",
@@ -613,6 +614,18 @@ def _topic_counts(overrides: dict[str, int]) -> dict[str, int]:
     return {topic: overrides.get(topic, 0) for topic in DEFAULT_RADAR_TOPICS}
 
 
+#: Per-section counts before the cap (sum == diff_counts: 6 added / 4 removed / 7 modified);
+#: the 12 retained diffs are 3/2/1 (Risk Factors) and 2/1/3 (MD&A).
+SEQUENTIAL_SECTION_COUNTS: dict[str, dict[str, int]] = {
+    SECTION_RISK_FACTORS: {"added": 4, "removed": 2, "modified": 2},
+    SECTION_MDNA: {"added": 2, "removed": 2, "modified": 5},
+}
+YOY_SECTION_COUNTS: dict[str, dict[str, int]] = {
+    SECTION_RISK_FACTORS: {"added": 0, "removed": 1, "modified": 1},
+    SECTION_MDNA: {"added": 2, "removed": 0, "modified": 0},
+}
+
+
 def make_filing_diff(
     *,
     current: FilingRef = CURRENT_10Q,
@@ -645,6 +658,7 @@ def make_filing_diff(
         diffs=list(SEQUENTIAL_DIFFS),
         diff_counts={"added": 6, "removed": 4, "modified": 7},
         total_diffs_before_cap=17,
+        section_counts={k: dict(v) for k, v in SEQUENTIAL_SECTION_COUNTS.items()},
         topic_counts=_topic_counts(
             {
                 "AI": 5,
@@ -682,6 +696,7 @@ def make_yoy_diff() -> FilingDiffResult:
         diffs=list(YOY_DIFFS),
         diff_counts={"added": 2, "removed": 1, "modified": 1},
         total_diffs_before_cap=4,
+        section_counts={k: dict(v) for k, v in YOY_SECTION_COUNTS.items()},
         topic_counts=_topic_counts({"AI": 1, "tariff": 1, "restructuring": 1}),
     )
 
@@ -721,8 +736,13 @@ def make_bundle(
         prior_year_filing=prior_year,
         earnings_release_filing=release,
         transcript_path=TRANSCRIPT_PATH if with_transcript else None,
+        earnings_release_exhibit="EX-99.1" if with_release else None,
         max_diffs=max_diffs,
     )
+    if not with_transcript:
+        filing_diff = filing_diff.model_copy(update={"transcript_text": None})
+    if not with_release:
+        filing_diff = filing_diff.model_copy(update={"earnings_release_8k_text": None})
     return AnalysisBundle(
         metadata=metadata,
         financials=financials,
@@ -812,6 +832,8 @@ def make_fetch_result(
     with_prior_year: bool = True,
     with_release: bool = True,
     with_transcript: bool = True,
+    release_truncated: bool = False,
+    transcript_truncated: bool = False,
     warnings: list[AnalysisWarning] | None = None,
 ) -> FetchResult:
     annual = form.startswith("10-K")
@@ -835,6 +857,7 @@ def make_fetch_result(
                 items=["2.02", "9.01"],
                 exhibit="EX-99.1",
                 text="AMD Reports Third Quarter 2026 Financial Results. Revenue of $10.85 billion.",
+                truncated=release_truncated,
             )
             if with_release
             else None
@@ -844,6 +867,7 @@ def make_fetch_result(
                 path=TRANSCRIPT_PATH,
                 text="Lisa Su: Thank you. Q3 was an outstanding quarter.",
                 source="auto_discovered",
+                truncated=transcript_truncated,
             )
             if with_transcript
             else None

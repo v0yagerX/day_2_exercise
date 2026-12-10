@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
 import earnings_analyzer
-from earnings_analyzer import diff_engine, metrics, pipeline
+from earnings_analyzer import diff_engine, metrics, pipeline, report_scaffold
 from earnings_analyzer.models import (
     DEFAULT_RADAR_TOPICS,
     AnalysisBundle,
@@ -249,18 +250,96 @@ def test_same_code_different_message_is_kept() -> None:
     assert pipeline.merge_warnings([a, b], [a, c], []) == [a, b, c]
 
 
-def test_missing_fiscal_label_records_pipeline_warning(fake: Recorder) -> None:
-    fetch = make_fetch_result()
-    unlabeled = fetch.current.model_copy(
+def _unlabeled(fetch: FetchResult) -> FetchResult:
+    current = fetch.current.model_copy(
         update={"filing": fetch.current.filing.model_copy(update={"fiscal_period_label": None})}
     )
-    bundle = pipeline.assemble_bundle(
-        fetch.model_copy(update={"current": unlabeled}), generated_at=FIXED_TIME
-    )
+    return fetch.model_copy(update={"current": current})
+
+
+def test_missing_fiscal_label_records_pipeline_warning(fake: Recorder) -> None:
+    fetch = _unlabeled(make_fetch_result(warnings=[]))  # nothing from the fetcher explains it
+    bundle = pipeline.assemble_bundle(fetch, generated_at=FIXED_TIME)
     assert fake.metric_calls[0]["current"] is None
-    assert [w.code for w in bundle.warnings if w.source == "pipeline"] == [
-        "fiscal_period_label_missing"
-    ]
+    own = [w for w in bundle.warnings if w.source == "pipeline"]
+    assert [w.code for w in own] == ["fiscal_period_label_missing"]
+    assert own[0].severity == "warning"
+    assert own[0].message == (
+        "The current 10-Q has no fiscal-period label; metrics use the newest statement period "
+        "available (Q3 2026), which may be an earlier period than the filing."
+    )
+
+
+def test_missing_fiscal_label_message_when_metrics_have_no_period(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorder = Recorder()
+
+    def no_period(statements: FinancialStatements, **kwargs: Any) -> FinancialSummary:
+        summary = recorder.summarize_statements(statements, **kwargs)
+        return summary.model_copy(update={"current_period": None})
+
+    monkeypatch.setattr(metrics, "summarize_statements", no_period)
+    monkeypatch.setattr(diff_engine, "build_filing_diff", recorder.build_filing_diff)
+    bundle = pipeline.assemble_bundle(
+        _unlabeled(make_fetch_result(warnings=[])), generated_at=FIXED_TIME
+    )
+    (own,) = [w for w in bundle.warnings if w.source == "pipeline"]
+    assert own.message.endswith(
+        "no statement period could be matched, so current-period metrics are n/a."
+    )
+    assert "None" not in own.message
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "fiscal_period_label_unverified",
+        "fiscal_period_label_conflict",
+        "fiscal_period_label_inconsistent",
+        "statement_columns_stale",
+    ],
+)
+def test_fetcher_explained_label_gets_no_duplicate_pipeline_warning(
+    fake: Recorder, code: str
+) -> None:
+    explained = AnalysisWarning(
+        source="fetcher",
+        code=code,
+        message="Could not match the current filing to a statement column.",
+    )
+    fetch = _unlabeled(make_fetch_result(warnings=[explained]))
+    bundle = pipeline.assemble_bundle(fetch, generated_at=FIXED_TIME)
+    fiscal = [w for w in bundle.warnings if "fiscal_period" in w.code or "stale" in w.code]
+    assert fiscal == [explained]  # exactly one fiscal-label warning
+    assert not [w for w in bundle.warnings if w.source == "pipeline"]
+
+
+def test_form_mismatch_message_is_plain_english(fake: Recorder) -> None:
+    fetch = make_fetch_result("10-Q").model_copy(update={"form": "10-Q/A"})
+    bundle = pipeline.assemble_bundle(fetch, generated_at=FIXED_TIME)
+    (own,) = [w for w in bundle.warnings if w.source == "pipeline"]
+    assert own.code == "form_mismatch"
+    assert own.message == (
+        "The fetched form 10-Q/A differs from the current filing's form 10-Q; the filing's form "
+        "is used."
+    )
+
+
+def test_metadata_records_release_exhibit_and_truncation(fake: Recorder) -> None:
+    plain = pipeline.assemble_bundle(make_fetch_result(), generated_at=FIXED_TIME).metadata
+    assert plain.earnings_release_exhibit == "EX-99.1"
+    assert plain.earnings_release_truncated is False and plain.transcript_truncated is False
+    clipped = pipeline.assemble_bundle(
+        make_fetch_result(release_truncated=True, transcript_truncated=True),
+        generated_at=FIXED_TIME,
+    ).metadata
+    assert clipped.earnings_release_truncated is True and clipped.transcript_truncated is True
+    bare = pipeline.assemble_bundle(
+        make_fetch_result(with_release=False, with_transcript=False), generated_at=FIXED_TIME
+    ).metadata
+    assert bare.earnings_release_exhibit is None
+    assert bare.earnings_release_truncated is False and bare.transcript_truncated is False
 
 
 def test_negative_max_diffs_rejected(fake: Recorder) -> None:
@@ -288,3 +367,8 @@ def test_end_to_end_with_real_metrics_and_diff_engine() -> None:
     assert bundle.financials.period_basis == "quarterly"
     assert bundle.filing_diff_yoy is not None
     assert bundle.filing_diff.earnings_release_8k_text is not None
+    assert bundle.metadata.earnings_release_exhibit == "EX-99.1"
+    memo = report_scaffold.render_memo(bundle)
+    assert "| Section | Added | Removed | Modified |" in memo
+    assert "- Earnings release text: exhibit EX-99.1; complete (" in memo
+    assert re.search(r"\b(nan|NaN|None|null|inf|Infinity)\b", memo) is None

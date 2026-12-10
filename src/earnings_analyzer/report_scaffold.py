@@ -19,7 +19,7 @@ import math
 import os
 import re
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Literal
@@ -36,6 +36,7 @@ from earnings_analyzer.models import (
     QUALITATIVE_SECTIONS,
     AnalysisBundle,
     AnalysisWarning,
+    BundleMetadata,
     DeltaUnit,
     FilingDiffResult,
     FilingRef,
@@ -46,6 +47,8 @@ from earnings_analyzer.models import (
     PeriodTable,
     QualityFlag,
     ReportArtifacts,
+    fs_safe_component,
+    prior_quarter_label,
     qualitative_open_marker,
 )
 
@@ -90,6 +93,14 @@ _FLAG_BELOW_THRESHOLD = frozenset({"fcf_conversion_low"})
 _COMPARISON_TITLES = {"sequential": "Sequential", "year_over_year": "Year-over-Year"}
 _SAFE_PATH_PART_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _HTML_START_RE = re.compile(r"<(?=[A-Za-z/!?])")
+_PIPE_RUN_RE = re.compile(r"(\\*)\|")
+#: The volatile tail of the memo's header line (timestamp + tool version), ignored when the
+#: generated text of an existing memo is compared with a fresh rendering.
+_VOLATILE_HEADER_RE = re.compile(r" · \*\*Generated:\*\*[^\n]*")
+#: Fetcher warning: a fiscal-Q1 10-Q's sequential comparator is the Q3 10-Q (10-K in between).
+SPANS_ANNUAL_REPORT_CODE = "sequential_spans_annual_report"
+#: Fetcher warning: the 8-K text is the filing body because no EX-99 exhibit was found.
+RELEASE_EXHIBIT_MISSING_CODE = "earnings_release_exhibit_missing"
 _BLOCK_RE = re.compile(
     rf'<!--\s*{QUALITATIVE_MARKER}\s+id="(?P<id>[^"]+)"\s*-->'
     rf"(?P<body>(?:(?!<!--\s*/?{QUALITATIVE_MARKER}).)*?)"
@@ -191,14 +202,24 @@ def _inline(text: str) -> str:
     return _HTML_START_RE.sub("&lt;", " ".join(str(text).split()))
 
 
+def _escape_pipes(text: str) -> str:
+    """Escape every ``|`` as ``\\|`` and double any backslashes right before it.
+
+    Renderer-independent: cmark-gfm (GitHub), markdown-it and Python-Markdown all keep the
+    cell intact and show a literal ``\\|`` in filing text as ``\\|`` (not as an extra column).
+    """
+    return _PIPE_RUN_RE.sub(lambda m: m.group(1) * 2 + "\\|", text)
+
+
 def _cell(value: object) -> str:
-    return _inline(str(value)).replace("|", "\\|")
+    return _escape_pipes(_inline(str(value)))
 
 
 def render_markdown_table(
     headers: Sequence[str], rows: Sequence[Sequence[str]], align: Sequence[Align] | None = None
 ) -> str:
-    """GitHub-flavored Markdown table; escapes ``|`` and newlines inside cells.
+    """GitHub-flavored Markdown table; escapes ``|`` (and backslashes right before it) and
+    collapses newlines inside cells.
 
     Every row must have exactly ``len(headers)`` cells (``ValueError`` otherwise). ``align``
     defaults to left for every column. No trailing newline.
@@ -307,10 +328,20 @@ def _render_header(bundle: AnalysisBundle) -> str:
     title = (
         f"# {_inline(meta.company_name)} ({meta.ticker}) — {meta.form} Earnings & Filing Diff Memo"
     )
-    fiscal = current.fiscal_period_label or bundle.financials.current_period or NA
-    end = current.period_of_report
+    end = _fmt_date(current.period_of_report)
+    metrics_period = bundle.financials.current_period
+    if current.fiscal_period_label:
+        fiscal = f"{current.fiscal_period_label} (period ended {end})"
+    elif metrics_period:
+        # Never pair a fallback statement column with the filing's own period end.
+        fiscal = (
+            f"unverified (period ended {end}; metrics use statement column {metrics_period}, "
+            "see Data Warnings)"
+        )
+    else:
+        fiscal = f"{NA} (period ended {end})"
     meta_line = (
-        f"**Fiscal period:** {fiscal} (period ended {_fmt_date(end)}) · "
+        f"**Fiscal period:** {fiscal} · "
         f"**Filed:** {current.filing_date.isoformat()} · "
         f"**Generated:** {_fmt_timestamp(meta.generated_at)} · "
         f"**Tool:** earnings-analyzer {meta.tool_version} (bundle schema {meta.schema_version})"
@@ -344,7 +375,7 @@ def _render_sources(bundle: AnalysisBundle) -> str:
 
     add("Current filing", meta.current_filing)
     add(
-        "Prior fiscal year (sequential)" if annual else "Prior quarter (sequential)",
+        "Prior fiscal year (sequential)" if annual else "Prior 10-Q (sequential)",
         meta.prior_sequential_filing,
     )
     if not annual:
@@ -353,7 +384,81 @@ def _render_sources(bundle: AnalysisBundle) -> str:
     if meta.transcript_path:
         rows.append(["Earnings call transcript", "local file", NA, NA, f"`{meta.transcript_path}`"])
     table = render_markdown_table(["Role", "Form", "Period", "Filed", "Link"], rows)
-    return f"## Source Filings\n\n{table}"
+    notes = _source_notes(bundle)
+    if not notes:
+        return f"## Source Filings\n\n{table}"
+    return f"## Source Filings\n\n{table}\n\n" + "\n".join(f"- {n}" for n in notes)
+
+
+def _text_status(text: str | None, *, truncated: bool) -> str:
+    if not text:
+        return "no text in the bundle"
+    size = f"{len(text):,} characters in the bundle"
+    return f"truncated for size ({size})" if truncated else f"complete ({size})"
+
+
+def _release_source(bundle: AnalysisBundle) -> str:
+    exhibit = bundle.metadata.earnings_release_exhibit
+    if exhibit:
+        return f"exhibit {_inline(exhibit)}"
+    if any(w.code == RELEASE_EXHIBIT_MISSING_CODE for w in bundle.warnings):
+        return "the 8-K body (no EX-99 exhibit found)"
+    return "source exhibit not recorded"
+
+
+def sequential_spans_annual_report(bundle: AnalysisBundle) -> bool:
+    """True when a 10-Q's sequential comparator is the 10-Q two quarters back (a fiscal-Q1
+    10-Q vs the Q3 10-Q), so the annual report in between is not part of the diff.
+
+    Signalled by the fetcher's ``sequential_spans_annual_report`` warning; label arithmetic
+    (``Q1 Y`` vs ``Q3 Y-1``) is the fallback for bundles built without that warning.
+    """
+    meta = bundle.metadata
+    if meta.period_basis != "quarterly" or meta.prior_sequential_filing is None:
+        return False
+    if any(w.code == SPANS_ANNUAL_REPORT_CODE for w in bundle.warnings):
+        return True
+    current = meta.current_filing.fiscal_period_label
+    prior = meta.prior_sequential_filing.fiscal_period_label
+    if not current or not prior or not current.startswith("Q1 "):
+        return False
+    previous = prior_quarter_label(current)
+    return previous is not None and prior_quarter_label(previous) == prior
+
+
+def _spans_annual_note(meta: BundleMetadata) -> str:
+    prior = meta.prior_sequential_filing
+    parts = []
+    if prior is not None and prior.fiscal_period_label:
+        parts.append(prior.fiscal_period_label)
+    if prior is not None and prior.period_of_report is not None:
+        parts.append(f"ended {prior.period_of_report.isoformat()}")
+    period = f" ({', '.join(parts)})" if parts else ""
+    return (
+        f"The sequential comparator is the prior 10-Q{period}, two quarters back: the "
+        "annual report (10-K) filed in between is not diffed, so `removed` paragraphs may have "
+        "moved into the 10-K or been updated there; they are not necessarily dropped "
+        "disclosures."
+    )
+
+
+def _source_notes(bundle: AnalysisBundle) -> list[str]:
+    meta = bundle.metadata
+    notes: list[str] = []
+    if meta.earnings_release_filing is not None:
+        status = _text_status(
+            bundle.filing_diff.earnings_release_8k_text,
+            truncated=meta.earnings_release_truncated,
+        )
+        notes.append(f"Earnings release text: {_release_source(bundle)}; {status}.")
+    if meta.transcript_path:
+        status = _text_status(
+            bundle.filing_diff.transcript_text, truncated=meta.transcript_truncated
+        )
+        notes.append(f"Call transcript text: {status}.")
+    if sequential_spans_annual_report(bundle):
+        notes.append(_spans_annual_note(meta))
+    return notes
 
 
 def _render_placeholder_section(index: int) -> str:
@@ -380,7 +485,28 @@ def _metric_rows(metrics: Sequence[MetricValue], *, annual: bool) -> list[list[s
     return rows
 
 
-def _render_key_metrics(fin: FinancialSummary) -> str:
+def metrics_period_caveat(bundle: AnalysisBundle) -> str | None:
+    """Plain-English caution when the metrics' statement column is not verified to be the
+    current filing's own fiscal period; ``None`` when it is (or when there is no column)."""
+    label = bundle.metadata.current_filing.fiscal_period_label
+    column = bundle.financials.current_period
+    if column is None:
+        return None
+    if label is None:
+        return (
+            "the filing's fiscal period could not be verified against the statement columns, "
+            f"so these figures are for statement column {column}, the newest available, which "
+            "may be an earlier period than the filing (see Data Warnings)."
+        )
+    if label != column:
+        return (
+            f"these figures are for statement column {column}, not the filing's fiscal period "
+            f"{label} (see Data Warnings)."
+        )
+    return None
+
+
+def _render_key_metrics(fin: FinancialSummary, *, caveat: str | None = None) -> str:
     annual = fin.period_basis == "annual"
     current = _period_header(fin.current_period, "Current")
     yoy = _period_header(fin.prior_yoy_period, "Prior year")
@@ -399,6 +525,8 @@ def _render_key_metrics(fin: FinancialSummary) -> str:
         "multiples (x) as absolute differences. USD amounts are scaled for display; exact "
         "values are in the bundle.",
     ]
+    if caveat:
+        parts.append(f"**Caution:** {caveat}")
     for group, title in _METRIC_GROUPS:
         metrics: list[MetricValue] = getattr(fin, group)
         body = (
@@ -486,11 +614,41 @@ def _diff_heading(result: FilingDiffResult) -> str:
     return f"### {label}: {cur_text} vs {prior_text}"
 
 
-def _render_diff_counts(result: FilingDiffResult) -> str:
+def _diff_sections(result: FilingDiffResult) -> list[str]:
+    """Compared sections first, then any other section with counts or retained diffs."""
     sections = list(result.sections_compared)
-    for d in result.diffs:
-        if d.section_name not in sections:
-            sections.append(d.section_name)
+    for name in [*result.section_counts, *(d.section_name for d in result.diffs)]:
+        if name not in sections:
+            sections.append(name)
+    return sections
+
+
+def _render_section_counts(result: FilingDiffResult) -> str:
+    """Exact per-section counts before the cap (``section_counts``) + retained diffs."""
+    kinds = ("added", "removed", "modified")
+    rows: list[list[str]] = []
+    for section in _diff_sections(result):
+        counts = result.section_counts.get(section, {})
+        retained = sum(1 for d in result.diffs if d.section_name == section)
+        rows.append([section, *(_count(counts, kind) for kind in kinds), str(retained)])
+    rows.append(
+        ["Total", *(_count(result.diff_counts, kind) for kind in kinds), str(len(result.diffs))]
+    )
+    table = render_markdown_table(
+        ["Section", "Added", "Removed", "Modified", "Retained"],
+        rows,
+        ["left", "right", "right", "right", "right"],
+    )
+    return (
+        f"{table}\n\nAdded / Removed / Modified count every change before the cap; Retained = "
+        "diffs kept in the bundle (the ranked list below)."
+    )
+
+
+def _render_diff_counts(result: FilingDiffResult) -> str:
+    if result.section_counts:
+        return _render_section_counts(result)
+    sections = _diff_sections(result)
     capped = len(result.diffs) < result.total_diffs_before_cap
     rows: list[list[str]] = []
     for section in sections:
@@ -559,7 +717,16 @@ def _render_top_diffs(result: FilingDiffResult) -> str:
     return "\n\n".join([table, *notes])
 
 
-def _render_one_diff(result: FilingDiffResult, *, primary: bool) -> str:
+def _bundled_text(text: str | None, *, truncated: bool, missing: str) -> str:
+    if not text:
+        return missing
+    clipped = "; truncated for size" if truncated else ""
+    return f"included in the bundle ({len(text):,} characters{clipped})"
+
+
+def _render_one_diff(result: FilingDiffResult, *, bundle: AnalysisBundle | None = None) -> str:
+    """One comparison; ``bundle`` is given for the primary (sequential) diff only, which also
+    carries the 8-K / transcript text status and the two-quarters-back note."""
     parts = [_diff_heading(result)]
     current = f"**Current:** {_filing_short(result.current_filing)}"
     if result.prior_filing is None:
@@ -575,20 +742,19 @@ def _render_one_diff(result: FilingDiffResult, *, primary: bool) -> str:
         f"Sections compared: {compared}. Sections missing: {missing}. "
         f"Diffs: {result.total_diffs_before_cap} before cap, {len(result.diffs)} retained."
     )
-    if primary:
-        release = result.earnings_release_8k_text
-        transcript = result.transcript_text
-        release_text = (
-            f"included in the bundle ({len(release):,} characters)" if release else "not available"
+    if bundle is not None:
+        meta = bundle.metadata
+        release = _bundled_text(
+            result.earnings_release_8k_text,
+            truncated=meta.earnings_release_truncated,
+            missing="not available",
         )
-        transcript_text = (
-            f"included in the bundle ({len(transcript):,} characters)"
-            if transcript
-            else "not provided"
+        transcript = _bundled_text(
+            result.transcript_text, truncated=meta.transcript_truncated, missing="not provided"
         )
-        parts.append(
-            f"8-K earnings release text: {release_text}. Call transcript: {transcript_text}."
-        )
+        parts.append(f"8-K earnings release text: {release}. Call transcript: {transcript}.")
+        if sequential_spans_annual_report(bundle):
+            parts.append(f"**Note:** {_spans_annual_note(meta)}")
     if result.prior_filing is not None:
         parts.append(_render_diff_counts(result))
         parts.append(f"**Radar topics**\n\n{_render_radar(result)}")
@@ -597,17 +763,34 @@ def _render_one_diff(result: FilingDiffResult, *, primary: bool) -> str:
 
 
 def _render_diff_summary(bundle: AnalysisBundle) -> str:
-    parts = ["## Filing Diff Summary", _render_one_diff(bundle.filing_diff, primary=True)]
+    parts = ["## Filing Diff Summary", _render_one_diff(bundle.filing_diff, bundle=bundle)]
     if bundle.filing_diff_yoy is not None:
-        parts.append(_render_one_diff(bundle.filing_diff_yoy, primary=False))
+        parts.append(_render_one_diff(bundle.filing_diff_yoy))
     return "\n\n".join(parts)
 
 
+def _warning_bullet(warning: AnalysisWarning, extra: int = 0) -> str:
+    more = f" (and {extra} more like this in the bundle's warnings)" if extra else ""
+    return f"- **{warning.source}/{warning.code}**: {_inline(warning.message)}{more}"
+
+
+def _note_bullets(notes: Iterable[AnalysisWarning]) -> list[str]:
+    """One bullet per (source, code): the first message, plus how many more share it."""
+    groups: dict[tuple[str, str], list[AnalysisWarning]] = {}
+    for note in notes:
+        groups.setdefault((note.source, note.code), []).append(note)
+    return [_warning_bullet(items[0], len(items) - 1) for items in groups.values()]
+
+
 def _render_warnings(warnings: Sequence[AnalysisWarning]) -> str:
-    if not warnings:
-        return "## Data Warnings\n\nNone."
-    bullets = [f"- **{w.source}/{w.code}**: {_inline(w.message)}" for w in warnings]
-    return "## Data Warnings\n\n" + "\n".join(bullets)
+    """Data-quality warnings (``severity == "warning"``) as bullets, then a short "Notes" list
+    of benign ``info`` items (grouped by code)."""
+    gaps = [w for w in warnings if w.severity != "info"]
+    notes = [w for w in warnings if w.severity == "info"]
+    body = "\n".join(_warning_bullet(w) for w in gaps) if gaps else "None."
+    if notes:
+        body += "\n\n**Notes** (informational, no data gap):\n\n" + "\n".join(_note_bullets(notes))
+    return f"## Data Warnings\n\n{body}"
 
 
 def _render_methodology(bundle: AnalysisBundle) -> str:
@@ -655,7 +838,7 @@ def render_memo(bundle: AnalysisBundle) -> str:
         _render_header(bundle),
         _render_sources(bundle),
         _render_placeholder_section(0),
-        _render_key_metrics(fin),
+        _render_key_metrics(fin, caveat=metrics_period_caveat(bundle)),
         _render_flags(fin),
         _render_period_table(
             "Quarterly Trend", fin.raw_period_table, "_No quarterly history available._"
@@ -711,8 +894,12 @@ def artifact_stem(bundle: AnalysisBundle) -> str:
 
 
 def artifact_paths(bundle: AnalysisBundle, out_dir: Path = Path("reports")) -> ReportArtifacts:
-    """Where ``write_artifacts`` puts the bundle JSON and the memo (nothing is written)."""
-    ticker = _safe_path_part(bundle.metadata.ticker.upper(), "ticker")
+    """Where ``write_artifacts`` puts the bundle JSON and the memo (nothing is written).
+
+    The ticker folder is ``models.fs_safe_component`` of the ticker, so Windows device names
+    stay usable (``CON`` -> ``_CON``).
+    """
+    ticker = fs_safe_component(_safe_path_part(bundle.metadata.ticker.upper(), "ticker"))
     directory = Path(out_dir) / ticker
     stem = artifact_stem(bundle)
     return ReportArtifacts(
@@ -733,8 +920,89 @@ def memo_has_analysis(memo_path: Path) -> bool:
     return not set(_all_section_ids()) <= set(find_unfilled_placeholders(text))
 
 
+# ---------------------------------------------------------------------------
+# Generated text vs. an existing memo (stale-memo protection)
+# ---------------------------------------------------------------------------
+
+
+class StaleMemoError(RuntimeError):
+    """A memo with Claude's analysis exists, but its generated (Python-rendered) text no longer
+    matches the bundle being written, so keeping it would silently desynchronize memo and
+    bundle. Nothing was written; ``changed_lines`` lists the generated lines that differ."""
+
+    def __init__(self, memo_path: Path, changed_lines: Sequence[str]) -> None:
+        self.memo_path = Path(memo_path)
+        self.changed_lines = list(changed_lines)
+        super().__init__(
+            f"{self.memo_path} already contains Claude's analysis, but its generated tables and "
+            "figures do not match the bundle from this build, so neither file was written."
+        )
+
+
+def normalize_generated_text(text: str) -> str:
+    """``text`` without the volatile header fields (generation timestamp and tool version)."""
+    return _VOLATILE_HEADER_RE.sub("", text)
+
+
+def generated_segments(memo_text: str) -> list[str]:
+    """The Python-generated parts of a memo, in order.
+
+    Every ``CLAUDE_QUALITATIVE_SECTION`` block (pending, or filled inside its markers) is cut
+    out; the remaining segments are stripped and normalized with
+    ``normalize_generated_text``. Two renderings with equal segments show the same figures,
+    tables, warnings and diff ranks.
+    """
+    text = normalize_generated_text(memo_text)
+    segments: list[str] = []
+    start = 0
+    for match in _BLOCK_RE.finditer(text):
+        segments.append(text[start : match.start()])
+        start = match.end()
+    segments.append(text[start:])
+    return [s.strip() for s in segments if s.strip()]
+
+
+def _changed_lines(memo_text: str, fresh_memo: str) -> list[str]:
+    memo = normalize_generated_text(memo_text)
+    memo_lines = set(memo.splitlines())
+    changed: list[str] = []
+    for segment in generated_segments(fresh_memo):
+        if segment in memo:
+            continue
+        lines = [x for x in segment.splitlines() if x.strip() and x not in memo_lines]
+        for line in lines or segment.splitlines()[:1]:
+            if line not in changed:
+                changed.append(line)
+    return changed
+
+
+def changed_generated_lines(memo_text: str, bundle: AnalysisBundle) -> list[str]:
+    """Generated lines of ``render_memo(bundle)`` that ``memo_text`` does not contain verbatim
+    (volatile header fields ignored). Empty when the memo's tables, figures and diff ranks
+    match ``bundle``, whether or not its qualitative blocks are filled."""
+    return _changed_lines(memo_text, render_memo(bundle))
+
+
+def _read_bundle(path: Path) -> AnalysisBundle | None:
+    try:
+        return AnalysisBundle.model_validate_json(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):  # missing, unreadable or from an incompatible schema
+        return None
+
+
+def _file_mode() -> int:
+    """Mode for new report files: ``0o666`` minus the process umask (e.g. ``0o644``)."""
+    mask = os.umask(0o022)
+    os.umask(mask)
+    return 0o666 & ~mask
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
-    """Write UTF-8 ``text`` via a temp file in the same directory + ``os.replace``."""
+    """Write UTF-8 ``text`` via a temp file in the same directory + ``os.replace``.
+
+    The file gets normal permissions (``0o666`` minus the umask) instead of ``mkstemp``'s
+    private ``0o600``.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
@@ -742,6 +1010,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
             handle.write(text.encode("utf-8"))
             handle.flush()
             os.fsync(handle.fileno())
+        os.chmod(tmp_name, _file_mode())
         os.replace(tmp_name, path)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -754,17 +1023,41 @@ def write_artifacts(
 ) -> ReportArtifacts:
     """Write bundle JSON + memo Markdown under ``out_dir/{TICKER}/`` and return their paths.
 
-    The bundle JSON is always (re)written. The memo is (re)written unless one already exists
-    whose qualitative blocks Claude has (partly) filled in (``memo_has_analysis``) and
-    ``force`` is False; that memo is left untouched. Writes are atomic (temp + replace).
+    Without an existing analysis (or with ``force``) both files are (re)written. When the memo
+    already holds Claude's analysis (``memo_has_analysis``) it is never rewritten
+    (``memo_preserved=True``), and the memo and the bundle are kept consistent:
+
+    * the bundle on disk renders the same generated text as ``bundle`` (a same-input rebuild:
+      only the timestamp differs): both files are kept as they are;
+    * otherwise, the memo's generated text matches ``bundle``: the new bundle is written;
+    * otherwise: ``StaleMemoError`` and nothing is written (re-run with ``force`` to discard
+      the analysis, or move the memo aside).
+
+    Writes are atomic (temp + replace) with normal file permissions.
     """
     paths = artifact_paths(bundle, out_dir)
-    _atomic_write_text(paths.bundle_path, bundle_to_json(bundle) + "\n")
-    if not force and memo_has_analysis(paths.memo_path):
+    fresh_memo = render_memo(bundle)
+    bundle_text = bundle_to_json(bundle) + "\n"
+    if force or not memo_has_analysis(paths.memo_path):
+        _atomic_write_text(paths.bundle_path, bundle_text)
+        _atomic_write_text(paths.memo_path, fresh_memo)
+        return paths
+    kept = paths.model_copy(update={"memo_preserved": True})
+    previous = _read_bundle(paths.bundle_path)
+    if previous is not None and generated_segments(render_memo(previous)) == generated_segments(
+        fresh_memo
+    ):
         logger.info(
-            "Keeping %s: it already contains qualitative analysis (use force to overwrite)",
+            "Keeping %s and the bundle it was written from (%s): the rebuilt bundle renders the "
+            "same tables and figures",
             paths.memo_path,
+            paths.bundle_path,
         )
-    else:
-        _atomic_write_text(paths.memo_path, render_memo(bundle))
-    return paths
+        return kept
+    existing = paths.memo_path.read_text(encoding="utf-8", errors="replace")
+    changed = _changed_lines(existing, fresh_memo)
+    if changed:
+        raise StaleMemoError(paths.memo_path, changed)
+    _atomic_write_text(paths.bundle_path, bundle_text)
+    logger.info("Keeping %s: its generated text matches the rebuilt bundle", paths.memo_path)
+    return kept

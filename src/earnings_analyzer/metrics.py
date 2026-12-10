@@ -25,9 +25,31 @@ Resolution rules
 * Balance-sheet quirk: edgartools quarterly balance sheets skip ``Q4 YYYY`` columns (the Q4
   instant is the fiscal year-end balance). A needed ``Q4 YYYY`` balance is read from the
   ``FY YYYY`` column of the annual balance sheet and the note says so.
+* Q4 per-share quirk: companies never file a discrete Q4 EPS or Q4 weighted-average share
+  count. edgartools fills Q4 EPS with ``Q4 net income / FY weighted shares`` (an un-rounded
+  estimate that understates Q4 EPS for companies that buy back stock) and leaves Q4 shares
+  empty. A synthesised Q4 EPS (not a whole-cent value, or equal to that estimate) is
+  replaced: Q4 diluted shares = ``4 x FY - (Q1 + Q2 + Q3)`` (all three quarters required and
+  the result within 5 % of Q3), Q4 EPS = ``Q4 net income / Q4 shares`` rounded to 4 decimals
+  (net income available to common stockholders when reported, as in the EPS definition).
+  If that is not possible, Q4 EPS is ``None`` with a note; a genuinely reported (whole-cent)
+  Q4 EPS is kept as is.
+* Composition: cash & short-term investments and total debt are sums of line items. When the
+  current and a comparison period are not built from the same kinds of line items (e.g. cash
+  only vs cash + short-term investments), that delta (and the net-cash delta) is ``None`` and
+  an ``inconsistent_composition`` warning is recorded instead of comparing unlike totals.
+* Stock splits: a diluted share count that jumps by a split-like ratio while EPS moves the
+  opposite way is treated as a basis change, not dilution: EPS / share deltas are ``None``,
+  the share-dilution flag is ``insufficient_data`` and a ``possible_stock_split`` warning is
+  recorded.
+* Trend tables are anchored to the analyzed period: they never show quarters or fiscal years
+  that end after it (a ``period_table_truncated`` info note says when that shortens them).
 
-Rounding: derived ``%``/``x`` values and all deltas are rounded to 4 decimals; reported raw
-values (and exact USD sums/differences of them) are left unrounded.
+Rounding: derived ``%``/``x`` values, derived Q4 EPS and all deltas are rounded to 4 decimals;
+reported raw values (and exact USD/share-count sums/differences of them) are left unrounded.
+
+Warning severity: ``info`` for benign notes (derived Q4 per-share values, truncated trend
+tables); ``warning`` for data-quality gaps the analysis must acknowledge.
 
 Quality-flag severity: ``triggered`` flags are ``warning``, or ``critical`` when the observed
 value is beyond 2x the threshold distance from zero: more than twice an upper-bound threshold
@@ -37,12 +59,13 @@ half of the FCF-conversion minimum (< 35 %). ``clear``/``insufficient_data`` fla
 
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Literal, Protocol, TypeVar
+from typing import Literal, NamedTuple, Protocol, TypeVar
 
 import pandas as pd
 
@@ -54,6 +77,7 @@ from earnings_analyzer.models import (
     FLAG_SPREAD_BPS_THRESHOLD,
     METRIC_CATALOG,
     METRIC_SPECS,
+    PERIOD_LABEL_RE,
     AnalysisWarning,
     FinancialStatements,
     FinancialSummary,
@@ -67,7 +91,9 @@ from earnings_analyzer.models import (
     PeriodTableRow,
     QualityFlag,
     Severity,
+    StatementKind,
     StatementTable,
+    WarningSeverity,
     coerce_finite,
     is_period_label,
     period_columns,
@@ -84,11 +110,40 @@ ROUND_DIGITS = 4
 CRITICAL_MULTIPLE = 2.0
 #: Two reported amounts closer than this (USD) are treated as the same fact.
 _SAME_AMOUNT_TOLERANCE = 0.5
+#: Trend-table sizes: discrete quarters in ``raw_period_table``, fiscal years in
+#: ``annual_period_table``.
+TABLE_QUARTERS = 8
+TABLE_YEARS = 3
+#: A derived Q4 diluted share count (``4 x FY - (Q1 + Q2 + Q3)``) is only trusted within this
+#: relative distance of the Q3 count (guards 53-week years, anti-dilution in loss quarters
+#: and stock splits).
+_Q4_SHARES_MAX_DRIFT = 0.05
+#: ``EPS == net income / FY shares`` within this relative tolerance marks the edgartools
+#: Q4 estimate.
+_SYNTHESISED_EPS_RTOL = 1e-6
+#: Stock-split signature (see ``_split_ratio``): the diluted share counts of two periods
+#: differ by at least ``_SPLIT_MIN_RATIO`` (either direction) and sit close to a split factor:
+#: within ``_SPLIT_HALF_TOLERANCE`` of 3-for-2 / 5-for-2, or ``_SPLIT_WHOLE_TOLERANCE`` of a
+#: whole number >= 2. Without usable EPS evidence the ratio must be at least
+#: ``_SPLIT_MIN_RATIO_NO_EPS``.
+_SPLIT_MIN_RATIO = 1.4
+_SPLIT_HALF_FACTORS = (1.5, 2.5)
+_SPLIT_HALF_TOLERANCE = 0.04
+_SPLIT_WHOLE_TOLERANCE = 0.08
+_SPLIT_MIN_RATIO_NO_EPS = 2.75
 
 _T = TypeVar("_T")
 FlagUnit = Literal["bps", "%"]
 #: A note fragment and the period it applies to (``None``: the text names its own period).
 _Remark = tuple[str, str | None]
+
+
+class _Issue(NamedTuple):
+    """An extra warning raised while resolving a value (e.g. a zero denominator)."""
+
+    code: str
+    message: str
+    severity: WarningSeverity = "warning"
 
 
 # ---------------------------------------------------------------------------
@@ -219,6 +274,16 @@ _EPS_DILUTED = _ItemSpec(
         r"|diluted net (income|earnings) per share"
     ),
 )
+#: Numerator of diluted EPS (after preferred dividends / participating securities); used to
+#: derive Q4 EPS. Falls back to the headline net income when absent.
+_EPS_NUMERATOR = _ItemSpec(
+    "net income available to common stockholders",
+    (
+        "NetIncomeLossAvailableToCommonStockholdersDiluted",
+        "NetIncomeLossAvailableToCommonStockholdersBasic",
+    ),
+    warn=False,
+)
 _DILUTED_SHARES = _ItemSpec(
     "diluted weighted-average shares",
     (
@@ -294,6 +359,11 @@ _SHORT_TERM_INVESTMENTS = _ItemSpec(
         "ShortTermInvestments",
         "MarketableSecuritiesCurrent",
         "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
+        "DebtSecuritiesCurrent",  # e.g. NVIDIA "Marketable debt securities"
+        "AvailableForSaleSecuritiesCurrent",
+        "HeldToMaturitySecuritiesCurrent",
+        "OtherShortTermInvestments",
+        # EquitySecuritiesFvNi is deliberately absent: not a short-term debt investment.
     ),
     warn=False,
 )
@@ -314,7 +384,18 @@ _LT_DEBT_CURRENT = _ItemSpec(
     warn=False,
 )
 _SHORT_TERM_BORROWINGS = _ItemSpec(
-    "short-term borrowings", ("ShortTermBorrowings", "CommercialPaper"), warn=False
+    "short-term borrowings",
+    (
+        "ShortTermBorrowings",
+        "NotesAndLoansPayableCurrent",
+        "LoansPayableCurrent",
+        "CommercialPaper",
+        "OtherShortTermBorrowings",
+        # Coca-Cola tags its current "Loans and notes payable" with the (current + noncurrent)
+        # element; last resort only, and the note says how it was read.
+        "NotesAndLoansPayable",
+    ),
+    warn=False,
 )
 #: Total current debt (current maturities + short-term borrowings).
 _DEBT_CURRENT = _ItemSpec("current debt", ("DebtCurrent",), warn=False)
@@ -345,6 +426,12 @@ _CONCEPT_REMARKS: dict[str, str] = {
     "PaymentsToAcquireProductiveAssets": (
         "PaymentsToAcquireProductiveAssets may include intangible/other productive assets"
     ),
+    "NotesAndLoansPayable": (
+        "NotesAndLoansPayable read as short-term loans and notes payable (current liabilities)"
+    ),
+    "OtherShortTermInvestments": (
+        "OtherShortTermInvestments may cover only part of the short-term investments"
+    ),
     **{
         concept: f"{concept} includes finance lease obligations"
         for concept in (
@@ -356,6 +443,57 @@ _CONCEPT_REMARKS: dict[str, str] = {
 }
 
 _NO_BORROWINGS = "short-term borrowings / commercial paper not in the statement data (not added)"
+
+#: Line items each statement kind is searched for (``_SBC`` falls back to the income
+#: statement). This is the single source of ``CONCEPT_CANDIDATES``.
+_STATEMENT_ITEM_SPECS: dict[StatementKind, tuple[_ItemSpec, ...]] = {
+    "income": (
+        _REVENUE,
+        _COST_OF_REVENUE,
+        _GROSS_PROFIT,
+        _OPERATING_INCOME,
+        _NET_INCOME,
+        _EPS_DILUTED,
+        _EPS_NUMERATOR,
+        _DILUTED_SHARES,
+        _SBC,
+    ),
+    "balance_sheet": (
+        _CASH_AND_STI,
+        _CASH,
+        _SHORT_TERM_INVESTMENTS,
+        _LT_DEBT_TOTAL,
+        _LT_DEBT_NONCURRENT,
+        _LT_DEBT_CURRENT,
+        _SHORT_TERM_BORROWINGS,
+        _DEBT_CURRENT,
+        _CURRENT_ASSETS,
+        _CURRENT_LIABILITIES,
+        _ACCOUNTS_RECEIVABLE,
+        _INVENTORY,
+    ),
+    "cash_flow": (
+        _OPERATING_CASH_FLOW,
+        _CAPEX,
+        _SBC,
+        _DIVIDENDS,
+        _BUYBACKS,
+    ),
+}
+
+#: Every US-GAAP concept (no ``us-gaap:`` prefix) that ``metrics`` can resolve for a catalog
+#: metric, per statement kind, in resolution-priority order and de-duplicated. The fetcher
+#: uses it to back-fill rows that edgartools' standardized statement frames drop.
+CONCEPT_CANDIDATES: dict[str, tuple[str, ...]] = {
+    kind: tuple(dict.fromkeys(concept for spec in specs for concept in spec.concepts))
+    for kind, specs in _STATEMENT_ITEM_SPECS.items()
+}
+
+#: Composition labels of the summed balance-sheet metrics (see ``_Resolved.parts``).
+_PART_CASH = "cash and cash equivalents"
+_PART_STI = "short-term investments"
+_PART_LT_DEBT = "long-term debt"
+_PART_CURRENT_DEBT = "current debt (current maturities or short-term borrowings)"
 
 
 # ---------------------------------------------------------------------------
@@ -373,8 +511,11 @@ class _Resolved:
     remarks: tuple[_Remark, ...] = ()
     #: ``(line item, statement)`` pairs absent in a period the statement does cover.
     missing: tuple[tuple[str, str], ...] = ()
-    #: Extra ``(code, message)`` warnings (e.g. zero denominators).
-    issues: tuple[tuple[str, str], ...] = ()
+    #: Extra warnings (e.g. zero denominators, derived Q4 per-share values).
+    issues: tuple[_Issue, ...] = ()
+    #: Kinds of line items a summed value is built from (``_PART_*``); compared across
+    #: periods before computing a delta.
+    parts: tuple[str, ...] = ()
 
     def with_remark(self, text: str, period: str | None = None) -> _Resolved:
         return replace(self, remarks=_unique([*self.remarks, (text, period)]))
@@ -384,6 +525,11 @@ def _unique(items: Iterable[_T]) -> tuple[_T, ...]:
     return tuple(dict.fromkeys(items))
 
 
+def _upper_first(text: str) -> str:
+    """``"diluted EPS" -> "Diluted EPS"`` (unlike ``str.capitalize`` it keeps the rest)."""
+    return text[:1].upper() + text[1:]
+
+
 def _derived(
     value: float | None,
     inputs: Sequence[_Resolved],
@@ -391,7 +537,7 @@ def _derived(
     source: str | None = None,
     reason: str | None = None,
     remarks: Sequence[_Remark] = (),
-    issues: Sequence[tuple[str, str]] = (),
+    issues: Sequence[_Issue] = (),
 ) -> _Resolved:
     """Combine ``inputs`` provenance into a derived result (exact arithmetic only)."""
     value = _clean(value)
@@ -617,14 +763,14 @@ def _ratio(
         return _derived(None, inputs)
     if denominator.value <= 0:
         reason = f"not meaningful: {denominator_name} <= 0"
-        issues: tuple[tuple[str, str], ...] = ()
+        issues: tuple[_Issue, ...] = ()
         if warn_non_positive:
             issues = (
-                (
+                _Issue(
                     "not_meaningful",
-                    f"{denominator_name.capitalize()} is {_fmt_num(denominator.value)} for "
-                    f"{period}; ratios over it are None (no division by a non-positive "
-                    "denominator).",
+                    f"{_upper_first(denominator_name)} is {_fmt_num(denominator.value)} for "
+                    f"{period}; ratios that divide by it are n/a (they are not computed for a "
+                    "zero or negative denominator).",
                 ),
             )
         return _derived(None, inputs, reason=reason, issues=issues)
@@ -635,10 +781,20 @@ def _ratio(
 class _Engine:
     """Computes every line item and catalog metric for one period of a set of frames."""
 
-    def __init__(self, income: _Source, balance: _Source, cash_flow: _Source) -> None:
+    def __init__(
+        self,
+        income: _Source,
+        balance: _Source,
+        cash_flow: _Source,
+        *,
+        annual_income: _Statement | None = None,
+    ) -> None:
         self.income = income
         self.balance = balance
         self.cash_flow = cash_flow
+        #: Quarterly engines only: the annual income statement used to derive Q4 per-share
+        #: values (``FY`` weighted shares).
+        self.annual_income = annual_income
         self._cache: dict[str, dict[str, _Resolved]] = {}
 
     def items(self, period: str | None) -> dict[str, _Resolved]:
@@ -673,7 +829,9 @@ class _Engine:
     def _cash_and_sti(self, period: str) -> _Resolved:
         bs = self.balance
         combined = bs.find(_CASH_AND_STI, period)
-        if combined.value is not None or not bs.has(period):
+        if combined.value is not None:
+            return replace(combined, parts=(_PART_CASH, _PART_STI))
+        if not bs.has(period):
             return combined
         cash = bs.find(_CASH, period)
         if cash.value is None:
@@ -684,7 +842,7 @@ class _Engine:
             )
         sti = bs.find(_SHORT_TERM_INVESTMENTS, period)
         if sti.value is None:
-            return _derived(
+            resolved = _derived(
                 cash.value,
                 (cash,),
                 source=cash.source,
@@ -696,7 +854,11 @@ class _Engine:
                     ),
                 ),
             )
-        return _derived(cash.value + sti.value, (cash, sti), source=f"{cash.source} + {sti.source}")
+            return replace(resolved, parts=(_PART_CASH,))
+        resolved = _derived(
+            cash.value + sti.value, (cash, sti), source=f"{cash.source} + {sti.source}"
+        )
+        return replace(resolved, parts=(_PART_CASH, _PART_STI))
 
     def _total_debt(self, period: str) -> _Resolved:
         bs = self.balance
@@ -722,6 +884,7 @@ class _Engine:
                 return True
             return False
 
+        both = (_PART_LT_DEBT, _PART_CURRENT_DEBT)
         if total.value is not None:
             parts = [total]
             remarks.append((f"{total.source} already includes current maturities", None))
@@ -729,7 +892,7 @@ class _Engine:
                 remarks.append((_NO_BORROWINGS, period))
             elif not borrowings_duplicate():
                 parts.append(borrowings)
-            return self._sum(parts, remarks)
+            return self._sum(parts, remarks, both)
 
         noncurrent = bs.find(_LT_DEBT_NONCURRENT, period)
         if noncurrent.value is None:
@@ -741,6 +904,7 @@ class _Engine:
         parts = [noncurrent]
         debt_current = bs.find(_DEBT_CURRENT, period)
         if debt_current.value is not None:
+            # DebtCurrent already contains short-term borrowings: never add those on top.
             parts.append(debt_current)
             remarks.append(
                 (
@@ -749,7 +913,7 @@ class _Engine:
                     None,
                 )
             )
-            return self._sum(parts, remarks)
+            return self._sum(parts, remarks, both)
         if current_ltd.value is not None:
             parts.append(current_ltd)
         else:
@@ -763,17 +927,169 @@ class _Engine:
             remarks.append((_NO_BORROWINGS, period))
         elif not borrowings_duplicate():
             parts.append(borrowings)
-        return self._sum(parts, remarks)
+        return self._sum(parts, remarks, both if len(parts) > 1 else (_PART_LT_DEBT,))
 
     @staticmethod
-    def _sum(parts: Sequence[_Resolved], remarks: Sequence[_Remark]) -> _Resolved:
+    def _sum(
+        parts: Sequence[_Resolved], remarks: Sequence[_Remark], kinds: tuple[str, ...]
+    ) -> _Resolved:
         values = [p.value for p in parts if p.value is not None]
-        return _derived(
+        resolved = _derived(
             math.fsum(values),
             parts,
             source=" + ".join(str(p.source) for p in parts),
             remarks=remarks,
         )
+        return replace(resolved, parts=kinds)
+
+    # -- Q4 per-share values ------------------------------------------------
+
+    def _derive_q4_shares(self, year: str) -> tuple[_Resolved | None, str]:
+        """``4 x FY - (Q1 + Q2 + Q3)`` diluted weighted-average shares, or the reason why not."""
+        fy = f"FY {year}"
+        annual = self.annual_income
+        fy_shares = annual.find(_DILUTED_SHARES, fy).value if annual is not None else None
+        if fy_shares is None:
+            return None, f"the {fy} diluted share count is not available"
+        quarters = [f"Q{n} {year}" for n in (1, 2, 3)]
+        values = [self.income.find(_DILUTED_SHARES, q).value for q in quarters]
+        absent = [q for q, v in zip(quarters, values, strict=True) if v is None]
+        if absent:
+            plural = "counts are" if len(absent) > 1 else "count is"
+            return None, f"the {', '.join(absent)} diluted share {plural} not available"
+        q1, q2, q3 = (v for v in values if v is not None)
+        derived = math.fsum([4.0 * fy_shares, -q1, -q2, -q3])
+        if derived <= 0 or q3 <= 0 or abs(derived / q3 - 1.0) > _Q4_SHARES_MAX_DRIFT:
+            return None, (
+                f"4 x {fy} minus Q1-Q3 gives {_fmt_shares(derived)}, more than "
+                f"{_fmt_num(_Q4_SHARES_MAX_DRIFT * 100)}% away from the Q3 {year} count of "
+                f"{_fmt_shares(q3)}"
+            )
+        return (
+            _Resolved(
+                value=derived,
+                source=f"derived: 4 x {fy} - (Q1 + Q2 + Q3 {year}) diluted weighted-average shares",
+                remarks=(
+                    (
+                        f"Q4 {year} diluted weighted-average shares are not reported in XBRL; "
+                        f"derived as 4 x the {fy} weighted average minus the Q1-Q3 {year} "
+                        "weighted averages (an approximation that assumes equal-length quarters)",
+                        None,
+                    ),
+                ),
+            ),
+            "",
+        )
+
+    def _is_synthesised_q4_eps(
+        self, eps: float, numerators: Sequence[_Resolved], year: str
+    ) -> bool:
+        """True for the edgartools Q4 estimate: not a whole-cent value, or exactly
+        ``Q4 net income / FY diluted shares`` (for either EPS numerator)."""
+        cents = eps * 100.0
+        if abs(cents - round(cents)) > 1e-6:
+            return True
+        annual = self.annual_income
+        fy_shares = annual.find(_DILUTED_SHARES, f"FY {year}").value if annual else None
+        for numerator in numerators:
+            estimate = safe_div(numerator.value, fy_shares)
+            if estimate is not None and math.isclose(eps, estimate, rel_tol=_SYNTHESISED_EPS_RTOL):
+                return True
+        return False
+
+    def _q4_per_share(
+        self, period: str, net_income: _Resolved, eps: _Resolved, shares: _Resolved
+    ) -> tuple[_Resolved, _Resolved]:
+        """Replace edgartools' synthesised Q4 EPS and fill the missing Q4 share count."""
+        if self.annual_income is None or not period.startswith("Q4 "):
+            return eps, shares
+        if not self.income.has(period):
+            return eps, shares
+        year = period[3:]
+        derived, why_not = self._derive_q4_shares(year)
+        shares_derived = shares.value is None and derived is not None
+        if shares_derived:
+            assert derived is not None
+            shares = derived
+        elif shares.value is None:
+            shares = replace(shares, reason=f"{shares.reason}; not derivable ({why_not})")
+
+        # Diluted EPS divides income available to common stockholders (after preferred
+        # dividends); the headline net income is the fallback.
+        common = self.income.find(_EPS_NUMERATOR, period)
+        numerator = common if common.value is not None else net_income
+        synthesised = eps.value is not None and self._is_synthesised_q4_eps(
+            eps.value, (common, net_income), year
+        )
+        if eps.value is not None and not synthesised:
+            if shares_derived:
+                issue = _Issue(
+                    "q4_per_share_derived",
+                    f"{period} diluted weighted-average shares are not reported in XBRL; "
+                    f"{_fmt_shares(shares.value or 0.0)} was derived as 4 x the FY {year} "
+                    f"weighted average minus the Q1-Q3 {year} weighted averages.",
+                    "info",
+                )
+                shares = replace(shares, issues=(issue,))
+            return eps, shares
+
+        why: str | None = None
+        if numerator.value is None:
+            why = f"{period} net income is not reported"
+        elif shares.value is None:
+            why = why_not or f"the {period} diluted share count is not available"
+        elif shares.value <= 0:
+            why = f"the {period} diluted share count is not positive"
+        if why is not None:
+            if not synthesised:  # never reported: the missing-line-item warning covers it
+                return replace(eps, reason=f"{eps.reason}; not derivable ({why})"), shares
+            message = (
+                f"{period} diluted EPS is not reported in XBRL and could not be derived "
+                f"({why}); it is shown as n/a rather than the edgartools full-year-share "
+                "estimate."
+            )
+            return (
+                _Resolved(
+                    reason=f"Q4 diluted EPS not reported in XBRL; not derivable ({why})",
+                    issues=(_Issue("q4_eps_not_derivable", message),),
+                ),
+                shares,
+            )
+
+        assert numerator.value is not None and shares.value is not None
+        value = _round(numerator.value / shares.value)
+        assert value is not None
+        numerator_name = "net income" if numerator is net_income else _EPS_NUMERATOR.name
+        shares_text = (
+            f"{_fmt_shares(shares.value)} shares derived as 4 x the FY {year} weighted average "
+            f"minus the Q1-Q3 {year} weighted averages"
+            if shares_derived
+            else f"{_fmt_shares(shares.value)} reported shares"
+        )
+        issue = _Issue(
+            "q4_per_share_derived",
+            f"{period} diluted EPS is not reported in XBRL; {_fmt_num(value)} was derived as "
+            f"{period} {numerator_name} / {shares_text}. The 8-K earnings release figure is "
+            "authoritative.",
+            "info",
+        )
+        eps = _Resolved(
+            value=value,
+            source=f"derived: {numerator.source} / {period} diluted weighted-average shares",
+            remarks=(
+                *numerator.remarks,
+                (
+                    f"{period} diluted EPS is not reported in XBRL; derived as {period} "
+                    f"{numerator_name} / diluted weighted-average shares, rounded to 4 decimals "
+                    "(an approximation: the 8-K earnings release figure is authoritative)",
+                    None,
+                ),
+            ),
+            issues=(issue,),
+        )
+        if shares_derived:
+            shares = replace(shares, issues=(issue,))
+        return eps, shares
 
     # -- everything for one period ------------------------------------------
 
@@ -783,14 +1099,12 @@ class _Engine:
         gross_profit = self._gross_profit(period, revenue)
         operating_income = inc.find(_OPERATING_INCOME, period)
         net_income = inc.find(_NET_INCOME, period)
-        eps = inc.find(_EPS_DILUTED, period)
-        if eps.value is not None and period.startswith("Q4 "):
-            eps = eps.with_remark(
-                "Q4 EPS in SEC company facts is usually derived by edgartools "
-                "(Q4 net income / estimated weighted shares) rather than reported",
-                period,
-            )
-        shares = inc.find(_DILUTED_SHARES, period)
+        eps, shares = self._q4_per_share(
+            period,
+            net_income,
+            inc.find(_EPS_DILUTED, period),
+            inc.find(_DILUTED_SHARES, period),
+        )
 
         ocf = cf.find(_OPERATING_CASH_FLOW, period)
         capex = _magnitude(cf.find(_CAPEX, period), "capex", period)
@@ -805,7 +1119,10 @@ class _Engine:
         cash_sti = self._cash_and_sti(period)
         total_debt = self._total_debt(period)
         if cash_sti.value is not None and total_debt.value is not None:
-            net_cash = _derived(cash_sti.value - total_debt.value, (cash_sti, total_debt))
+            net_cash = replace(
+                _derived(cash_sti.value - total_debt.value, (cash_sti, total_debt)),
+                parts=(*cash_sti.parts, *total_debt.parts),
+            )
         else:
             net_cash = _derived(None, (cash_sti, total_debt))
         current_assets = bs.find(_CURRENT_ASSETS, period)
@@ -937,15 +1254,26 @@ def _build_metric(
     current: _Resolved,
     prior_qoq: _Resolved,
     prior_yoy: _Resolved,
+    *,
+    suppressed: Mapping[str, str] | None = None,
 ) -> MetricValue:
+    """One catalog metric; ``suppressed`` maps ``"QoQ"``/``"YoY"`` to the reason that delta is
+    not computed (unlike compositions, possible stock split)."""
+    suppressed = suppressed or {}
     qoq_delta = _delta(spec, current.value, prior_qoq.value)
     yoy_delta = _delta(spec, current.value, prior_yoy.value)
     delta_remarks: list[str] = []
+    if "QoQ" in suppressed:
+        qoq_delta = None
+    if "YoY" in suppressed:
+        yoy_delta = None
     for label, delta, prior, period in (
         ("QoQ", qoq_delta, prior_qoq.value, prior_qoq_period),
         ("YoY", yoy_delta, prior_yoy.value, prior_yoy_period),
     ):
-        if delta is None and current.value is not None and prior == 0:
+        if label in suppressed:
+            delta_remarks.append(_sentence(f"{label} change not computed: {suppressed[label]}"))
+        elif delta is None and current.value is not None and prior == 0:
             delta_remarks.append(f"{label} change undefined ({period} value is 0).")
     slots = [
         (period, resolved)
@@ -992,6 +1320,16 @@ def _fmt_usd(value: float) -> str:
 
 def _fmt_shares(value: float) -> str:
     return f"{value:,.0f}" if float(value).is_integer() else f"{value:,.2f}"
+
+
+def _fmt_eps(value: float) -> str:
+    """Per-share amount: ``2.97 -> "$2.97"``, ``-0.2 -> "-$0.2"``, ``0.9174 -> "$0.9174"``."""
+    return f"-${_fmt_num(-value)}" if value < 0 else f"${_fmt_num(value)}"
+
+
+def _fmt_ratio(ratio: float) -> str:
+    """Share-count ratio as ``"14.58x"`` (forward) or ``"1/10.00x"`` (reverse)."""
+    return f"{ratio:,.2f}x" if ratio >= 1 else f"1/{1 / ratio:,.2f}x"
 
 
 def _severity(triggered: bool, critical: bool) -> tuple[FlagStatus, Severity]:
@@ -1065,7 +1403,7 @@ def _spread_flag(
     assert spread is not None
     status, severity = _severity(spread > threshold, spread > CRITICAL_MULTIPLE * threshold)
     detail = (
-        f"{item_name.capitalize()} changed {_fmt_num(_round(item_growth) or 0.0, signed=True)}% "
+        f"{_upper_first(item_name)} changed {_fmt_num(_round(item_growth) or 0.0, signed=True)}% "
         f"YoY ({yoy_p} {_fmt_usd(item_p.value)} -> {cur_p} {_fmt_usd(item_c.value)}) vs "
         f"revenue {_fmt_num(_round(rev_growth) or 0.0, signed=True)}% "
         f"({_fmt_usd(rev_p.value)} -> {_fmt_usd(rev_c.value)}): spread "
@@ -1142,6 +1480,8 @@ def _dilution_flag(
     yoy: dict[str, _Resolved],
     cur_p: str | None,
     yoy_p: str | None,
+    *,
+    split_ratio: float | None = None,
 ) -> QualityFlag:
     code: FlagCode = "share_dilution"
     title = "Share-count dilution"
@@ -1156,6 +1496,18 @@ def _dilution_flag(
     growth = pct_change(shares_c.value, shares_p.value)
     if growth is None:
         return _insufficient(code, title, threshold, "%", f"{yoy_p} diluted share count is 0")
+    if split_ratio is not None:
+        return _insufficient(
+            code,
+            title,
+            threshold,
+            "%",
+            f"diluted weighted-average shares changed {_fmt_num(growth, signed=True)}% YoY "
+            f"({yoy_p} {_fmt_shares(shares_p.value)} -> {cur_p} {_fmt_shares(shares_c.value)}), "
+            f"a {_fmt_ratio(split_ratio)} change that looks like a stock split rather than "
+            "dilution, so the two counts are probably on different share bases (see the "
+            "possible stock split warning)",
+        )
     status, severity = _severity(growth > threshold, growth > CRITICAL_MULTIPLE * threshold)
     detail = (
         f"Diluted weighted-average shares changed {_fmt_num(growth, signed=True)}% YoY "
@@ -1251,6 +1603,8 @@ def _quality_flags(
     yoy: dict[str, _Resolved],
     cur_p: str | None,
     yoy_p: str | None,
+    *,
+    yoy_split_ratio: float | None = None,
 ) -> list[QualityFlag]:
     return [
         _spread_flag(
@@ -1274,7 +1628,7 @@ def _quality_flags(
             yoy_p,
         ),
         _fcf_conversion_flag(cur, cur_p),
-        _dilution_flag(cur, yoy, cur_p, yoy_p),
+        _dilution_flag(cur, yoy, cur_p, yoy_p, split_ratio=yoy_split_ratio),
         _sbc_flag(cur, cur_p),
     ]
 
@@ -1313,6 +1667,181 @@ def _period_table(engine: _Engine, periods: Sequence[str]) -> PeriodTable:
     return PeriodTable(periods=list(periods), rows=rows)
 
 
+def _label_key(label: str) -> tuple[int, int]:
+    """Chronological sort key: ``"Q3 2026" -> (2026, 3)``; ``"FY 2025" -> (2025, 4)`` (a fiscal
+    year ends with its Q4)."""
+    m = PERIOD_LABEL_RE.match(label)
+    if m is None:
+        raise ValueError(f"not a period label: {label}")
+    return int(m.group(2)), 4 if m.group(1) == "FY" else int(m.group(1)[1])
+
+
+def _anchored_periods(
+    periods: Sequence[str], anchor: str | None, limit: int
+) -> tuple[list[str], list[str]]:
+    """``(kept, later)``: the newest ``limit`` periods ending at or before ``anchor`` (newest
+    first) and the periods dropped because they end after it. ``anchor=None`` keeps the newest
+    ``limit`` periods."""
+    ordered = sorted(
+        dict.fromkeys(p for p in periods if is_period_label(p)), key=_label_key, reverse=True
+    )
+    if anchor is None or not is_period_label(anchor):
+        return ordered[:limit], []
+    key = _label_key(anchor)
+    later = [p for p in ordered if _label_key(p) > key]
+    kept = [p for p in ordered if _label_key(p) <= key][:limit]
+    return kept, later
+
+
+def _truncation_note(
+    kept: Sequence[str], later: Sequence[str], anchor: str, limit: int, *, unit: str, table: str
+) -> str | None:
+    """Info text when anchoring dropped later periods and left fewer than ``limit``."""
+    if not later or len(kept) >= limit:
+        return None
+    many = len(later) > 1
+    dropped = f"{len(later)} later {unit}{'s' if many else ''} ({', '.join(reversed(later))})"
+    if len(kept) > 1:
+        shown = f"{len(kept)} {unit}s ({kept[-1]} to {kept[0]})"
+    else:
+        shown = f"1 {unit} ({kept[0]})" if kept else f"no {unit}s"
+    return (
+        f"The {table} is anchored to the analyzed period ({anchor}): {dropped} in the "
+        f"statement data {'are' if many else 'is'} left out because {'they' if many else 'it'} "
+        f"ended after the analyzed period, so the table shows {shown} instead of {limit}."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Cross-period consistency: composition and stock splits
+# ---------------------------------------------------------------------------
+
+#: Summed metrics whose composition is compared before a delta is computed.
+_COMPOSED_KEYS: tuple[str, ...] = ("cash_and_st_investments", "total_debt")
+
+
+def _describe_parts(parts: Sequence[str]) -> str:
+    if len(parts) == 1:
+        return f"{parts[0]} only"
+    return " plus ".join(parts)
+
+
+def _composition_check(
+    label: str,
+    cur_p: str,
+    other_p: str,
+    cur: dict[str, _Resolved],
+    other: dict[str, _Resolved],
+    suppressed: dict[str, dict[str, str]],
+    warnings: _Warnings,
+) -> None:
+    """Suppress ``label`` deltas whose two periods are not built from the same line items."""
+    net_name = METRIC_SPECS["net_cash"].name
+    for key in _COMPOSED_KEYS:
+        a, b = cur[key], other[key]
+        if a.value is None or b.value is None or set(a.parts) == set(b.parts):
+            continue
+        name = METRIC_SPECS[key].name
+        why = (
+            f"{cur_p} {name} includes {_describe_parts(a.parts)}, but {other_p} includes "
+            f"{_describe_parts(b.parts)}"
+        )
+        suppressed.setdefault(key, {})[label] = f"{why}, so the two totals are not comparable"
+        reasons = suppressed.setdefault("net_cash", {})
+        net_why = f"{name} is not built from the same line items in {cur_p} and {other_p}"
+        reasons[label] = f"{reasons[label]}; {net_why}" if label in reasons else net_why
+        warnings.add(
+            "inconsistent_composition",
+            f"{why}. The {label} change in {name} (and in {net_name}) is n/a because the two "
+            "totals are not built from the same line items; the missing component may have "
+            "been left out of the statement data rather than be zero.",
+        )
+
+
+def _split_ratio(
+    shares_new: float | None,
+    shares_old: float | None,
+    eps_new: float | None,
+    eps_old: float | None,
+) -> float | None:
+    """``shares_new / shares_old`` when the pair looks like a stock split (or reverse split)
+    that only one side is restated for, else ``None``.
+
+    Signature: the share counts differ by a split-like factor (3-for-2 or 5-for-2 within
+    ``_SPLIT_HALF_TOLERANCE``, a whole number >= 2 within ``_SPLIT_WHOLE_TOLERANCE``; at least
+    ``_SPLIT_MIN_RATIO``) and diluted EPS moved the opposite way (fell when the count rose,
+    rose when it fell). EPS x shares is about net income, which a split does not move, so the
+    per-share figure moves inversely; issuance that funds earnings (an accretive deal) does
+    not. When EPS cannot tell (missing, zero or changing sign) only ratios of at least
+    ``_SPLIT_MIN_RATIO_NO_EPS`` count, so IPO-year conversions are not read as splits.
+    """
+    if shares_new is None or shares_old is None or shares_new <= 0 or shares_old <= 0:
+        return None
+    ratio = shares_new / shares_old
+    big = max(ratio, 1.0 / ratio)
+    if big < _SPLIT_MIN_RATIO:
+        return None
+    whole = float(max(2, round(big)))
+    near_factor = abs(big / whole - 1.0) <= _SPLIT_WHOLE_TOLERANCE or any(
+        abs(big / k - 1.0) <= _SPLIT_HALF_TOLERANCE for k in _SPLIT_HALF_FACTORS
+    )
+    if not near_factor:
+        return None
+    if eps_new is not None and eps_old is not None and eps_new * eps_old > 0:
+        eps_ratio = eps_new / eps_old  # same sign: positive
+        moved_inversely = eps_ratio < 1.0 if ratio > 1 else eps_ratio > 1.0
+        return ratio if moved_inversely else None
+    return ratio if big >= _SPLIT_MIN_RATIO_NO_EPS else None
+
+
+def _split_message(
+    older: str,
+    newer: str,
+    values: tuple[float, float, float | None, float | None],
+    consequences: Sequence[str],
+) -> str:
+    shares_new, shares_old, eps_new, eps_old = values
+    ratio = shares_new / shares_old
+    change = pct_change(shares_new, shares_old)
+    eps_text = ""
+    if eps_new is not None and eps_old is not None:
+        eps_text = f" while diluted EPS went from {_fmt_eps(eps_old)} to {_fmt_eps(eps_new)}"
+    text = (
+        f"Possible stock split between {older} and {newer}: diluted weighted-average shares "
+        f"went from {_fmt_shares(shares_old)} to {_fmt_shares(shares_new)} "
+        f"({_fmt_ratio(ratio)}){eps_text}. Per-share values and share counts on either side "
+        "are probably on different bases (one restated for the split, one not), so they are "
+        "not comparable."
+    )
+    if consequences:
+        text += f" {' '.join(consequences)}"
+    if change is not None:
+        text += (
+            " Check the filing for a stock split; if none occurred, the share count really "
+            f"changed by {_fmt_num(round(change, 1), signed=True)}%."
+        )
+    return text
+
+
+def _table_split_pairs(
+    table: PeriodTable,
+) -> list[tuple[str, str, tuple[float, float, float | None, float | None]]]:
+    """Adjacent periods of a trend table (skipping gaps) with a split signature."""
+    rows = {row.key: row.values for row in table.rows}
+    shares, eps = rows.get("diluted_shares", []), rows.get("eps_diluted", [])
+    present = [i for i, v in enumerate(shares) if v is not None]
+    pairs = []
+    for newer_i, older_i in itertools.pairwise(present):
+        s_new, s_old = shares[newer_i], shares[older_i]
+        e_new, e_old = eps[newer_i], eps[older_i]
+        assert s_new is not None and s_old is not None
+        if _split_ratio(s_new, s_old, e_new, e_old) is not None:
+            pairs.append(
+                (table.periods[older_i], table.periods[newer_i], (s_new, s_old, e_new, e_old))
+            )
+    return pairs
+
+
 # ---------------------------------------------------------------------------
 # Warnings
 # ---------------------------------------------------------------------------
@@ -1322,12 +1851,12 @@ class _Warnings:
     """Deduplicated warnings; missing line items aggregated to one warning per item."""
 
     def __init__(self) -> None:
-        self._general: dict[tuple[str, str], None] = {}
+        self._general: dict[tuple[str, str], WarningSeverity] = {}
         self._missing: dict[tuple[str, str], list[str]] = {}
-        self._issues: dict[tuple[str, str], None] = {}
+        self._issues: dict[tuple[str, str], WarningSeverity] = {}
 
-    def add(self, code: str, message: str) -> None:
-        self._general.setdefault((code, message), None)
+    def add(self, code: str, message: str, severity: WarningSeverity = "warning") -> None:
+        self._general.setdefault((code, message), severity)
 
     def collect(self, period: str, items: dict[str, _Resolved]) -> None:
         for resolved in items.values():
@@ -1336,23 +1865,29 @@ class _Warnings:
                 if period not in periods:
                     periods.append(period)
             for issue in resolved.issues:
-                self._issues.setdefault(issue, None)
+                self._issues.setdefault((issue.code, issue.message), issue.severity)
 
     def build(self) -> list[AnalysisWarning]:
-        out = [AnalysisWarning(source="metrics", code=c, message=m) for c, m in self._general]
+        out = [
+            AnalysisWarning(source="metrics", code=c, message=m, severity=s)
+            for (c, m), s in self._general.items()
+        ]
         for (name, where), periods in self._missing.items():
             out.append(
                 AnalysisWarning(
                     source="metrics",
                     code="missing_line_item",
                     message=(
-                        f"{name.capitalize()} not found in the {where} for "
-                        f"{', '.join(periods)}; metrics that depend on it are None "
+                        f"{_upper_first(name)} not found in the {where} for "
+                        f"{', '.join(periods)}; metrics that depend on it are n/a "
                         "(missing values are never zero-filled)."
                     ),
                 )
             )
-        out.extend(AnalysisWarning(source="metrics", code=c, message=m) for c, m in self._issues)
+        out.extend(
+            AnalysisWarning(source="metrics", code=c, message=m, severity=s)
+            for (c, m), s in self._issues.items()
+        )
         for warning in out:
             logger.debug("%s", warning)
         return out
@@ -1369,11 +1904,12 @@ def _engine_for(
     cash_flow: _Statement,
     *,
     annual_balance: _Statement | None = None,
+    annual_income: _Statement | None = None,
 ) -> _Engine:
     balance_source: _Source = (
         _Q4BalanceFallback(balance, annual_balance) if annual_balance is not None else balance
     )
-    return _Engine(income, balance_source, cash_flow)
+    return _Engine(income, balance_source, cash_flow, annual_income=annual_income)
 
 
 def _table_periods(income: _Statement, cash_flow: _Statement) -> list[str]:
@@ -1387,6 +1923,8 @@ def _resolve_current(
     warnings: _Warnings,
 ) -> str | None:
     available = reference.periods or next((s.periods for s in fallbacks if s.periods), [])
+    # Newest by label, not by column position (frames are newest-first by contract only).
+    available = sorted(available, key=_label_key, reverse=True)
     where = reference.name if reference.periods else "available statements"
     if requested is not None and requested in available:
         return requested
@@ -1395,13 +1933,13 @@ def _resolve_current(
         if newest is not None:
             warnings.add(
                 "period_not_found",
-                f"Requested current period {requested!r} is not a column of the {where} "
-                f"(available: {', '.join(available)}); using the newest period {newest!r}.",
+                f"Requested current period '{requested}' is not a column of the {where} "
+                f"(available: {', '.join(available)}); using the newest period '{newest}'.",
             )
             return newest
         if is_period_label(requested):
             return requested
-        warnings.add("period_not_found", f"Requested current period {requested!r} is invalid.")
+        warnings.add("period_not_found", f"Requested current period '{requested}' is invalid.")
     return newest
 
 
@@ -1423,10 +1961,10 @@ def compute_financial_summary(
     fiscal quarter label, YoY vs the same quarter a year earlier (label arithmetic, never
     column position). ``period_basis="annual"``: metrics use the annual frames (FY vs prior
     FY, no QoQ). The quarterly frames always feed ``raw_period_table`` and the annual frames
-    feed ``annual_period_table`` when given.
+    feed ``annual_period_table`` when given; both tables end at the analyzed period.
     """
     if period_basis not in ("quarterly", "annual"):
-        raise ValueError(f"period_basis must be 'quarterly' or 'annual', got {period_basis!r}")
+        raise ValueError(f"period_basis must be 'quarterly' or 'annual', got '{period_basis}'")
     warnings = _Warnings()
     q_inc = _Statement(income, "quarterly income statement")
     q_bs = _Statement(balance_sheet, "quarterly balance sheet")
@@ -1435,7 +1973,7 @@ def compute_financial_summary(
     a_bs = _Statement(annual_balance_sheet, "annual balance sheet")
     a_cf = _Statement(annual_cash_flow, "annual cash flow statement")
 
-    quarterly_engine = _engine_for(q_inc, q_bs, q_cf, annual_balance=a_bs)
+    quarterly_engine = _engine_for(q_inc, q_bs, q_cf, annual_balance=a_bs, annual_income=a_inc)
     annual_engine = _engine_for(a_inc, a_bs, a_cf)
 
     if period_basis == "quarterly":
@@ -1447,7 +1985,7 @@ def compute_financial_summary(
             warnings.add(
                 "missing_statement",
                 f"The {statement.name} was not provided (or has no period columns); "
-                "metrics from it are None.",
+                "metrics from it are n/a.",
             )
 
     current = _resolve_current(current_period, frames[0], (frames[2], frames[1]), warnings)
@@ -1459,7 +1997,7 @@ def compute_financial_summary(
     if current is None:
         warnings.add(
             "no_statement_data",
-            f"No {frequency} statement periods are available; every metric is None.",
+            f"No {frequency} statement periods are available; every metric is n/a.",
         )
 
     roles = (("current", current), ("prior quarter", prior_qoq), ("year-ago", prior_yoy))
@@ -1473,13 +2011,39 @@ def compute_financial_summary(
                 warnings.add(
                     "period_not_found",
                     f"{period} ({role} period) is not a column of the {statement.name}; "
-                    "metrics that need it are None.",
+                    "metrics that need it are n/a.",
                 )
 
     cur_items, qoq_items, yoy_items = (engine.items(p) for _, p in roles)
     for _, period in roles:
         if period is not None:
             warnings.collect(period, engine.items(period))
+
+    # Cross-period checks: deltas of unlike totals / split-distorted per-share data are n/a.
+    suppressed: dict[str, dict[str, str]] = {}
+    split_pairs: dict[tuple[str, str], tuple[float, float, float | None, float | None]] = {}
+    split_labels: dict[tuple[str, str], list[str]] = {}
+    yoy_split_ratio: float | None = None
+    for label, period, items in (("QoQ", prior_qoq, qoq_items), ("YoY", prior_yoy, yoy_items)):
+        if current is None or period is None or not items:
+            continue
+        _composition_check(label, current, period, cur_items, items, suppressed, warnings)
+        shares_c, shares_p = cur_items["diluted_shares"].value, items["diluted_shares"].value
+        eps_c, eps_p = cur_items["eps_diluted"].value, items["eps_diluted"].value
+        ratio = _split_ratio(shares_c, shares_p, eps_c, eps_p)
+        if ratio is None:
+            continue
+        assert shares_c is not None and shares_p is not None
+        why = (
+            f"possible stock split (diluted shares {_fmt_ratio(ratio)} between {period} and "
+            f"{current}; the per-share bases probably differ)"
+        )
+        for key in ("eps_diluted", "diluted_shares"):
+            suppressed.setdefault(key, {})[label] = why
+        split_pairs[(period, current)] = (shares_c, shares_p, eps_c, eps_p)
+        split_labels.setdefault((period, current), []).append(label)
+        if label == "YoY":
+            yoy_split_ratio = ratio
 
     groups: dict[MetricGroup, list[MetricValue]] = {
         "income": [],
@@ -1498,13 +2062,61 @@ def compute_financial_summary(
                 cur_items.get(spec.key, empty),
                 qoq_items.get(spec.key, empty),
                 yoy_items.get(spec.key, empty),
+                suppressed=suppressed.get(spec.key),
             )
         )
 
-    raw_table = _period_table(quarterly_engine, _table_periods(q_inc, q_cf))
+    # Trend tables end at the analyzed period (never show later quarters / fiscal years).
+    quarters, later_quarters = _anchored_periods(
+        _table_periods(q_inc, q_cf), current, TABLE_QUARTERS
+    )
+    raw_table = _period_table(quarterly_engine, quarters)
+    tables = [raw_table]
+    notes = [
+        (
+            quarters,
+            later_quarters,
+            TABLE_QUARTERS,
+            "quarter",
+            "quarterly trend table (raw_period_table)",
+        )
+    ]
     annual_table: PeriodTable | None = None
     if a_inc.provided or a_cf.provided or a_bs.provided:
-        annual_table = _period_table(annual_engine, _table_periods(a_inc, a_cf))
+        years, later_years = _anchored_periods(_table_periods(a_inc, a_cf), current, TABLE_YEARS)
+        annual_table = _period_table(annual_engine, years)
+        tables.append(annual_table)
+        notes.append(
+            (
+                years,
+                later_years,
+                TABLE_YEARS,
+                "fiscal year",
+                "annual trend table (annual_period_table)",
+            )
+        )
+    for kept, later, limit, unit, table_name in notes:
+        note = (
+            _truncation_note(kept, later, current, limit, unit=unit, table=table_name)
+            if current is not None
+            else None
+        )
+        if note:
+            warnings.add("period_table_truncated", note, "info")
+
+    for table in tables:
+        for older, newer, values in _table_split_pairs(table):
+            split_pairs.setdefault((older, newer), values)
+    for (older, newer), values in split_pairs.items():
+        labels = split_labels.get((older, newer), [])
+        consequences = []
+        if labels:
+            consequences.append(
+                f"The {' and '.join(labels)} changes in diluted EPS and diluted shares are not "
+                "computed"
+                + (" and the share-dilution flag is not evaluated." if "YoY" in labels else ".")
+            )
+        warnings.add("possible_stock_split", _split_message(older, newer, values, consequences))
 
     summary = FinancialSummary(
         period_basis=period_basis,
@@ -1515,7 +2127,9 @@ def compute_financial_summary(
         cash_flow=groups["cash_flow"],
         capital_allocation=groups["capital_allocation"],
         balance_sheet=groups["balance_sheet"],
-        quality_flags=_quality_flags(cur_items, yoy_items, current, prior_yoy),
+        quality_flags=_quality_flags(
+            cur_items, yoy_items, current, prior_yoy, yoy_split_ratio=yoy_split_ratio
+        ),
         raw_period_table=raw_table,
         annual_period_table=annual_table,
         warnings=warnings.build(),
