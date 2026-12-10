@@ -64,6 +64,7 @@ FlagStatus = Literal["triggered", "clear", "insufficient_data"]
 Severity = Literal["info", "warning", "critical"]
 WarningSource = Literal["fetcher", "metrics", "diff_engine", "pipeline", "report", "cli"]
 TranscriptSource = Literal["explicit", "auto_discovered"]
+WarningSeverity = Literal["info", "warning"]
 
 # ---------------------------------------------------------------------------
 # Shared constants
@@ -260,6 +261,13 @@ class AnalysisWarning(_Model):
     source: WarningSource
     code: str = Field(description="Stable snake_case identifier, e.g. 'missing_line_item'.")
     message: str
+    severity: WarningSeverity = Field(
+        default="warning",
+        description=(
+            "'warning' = a data-quality gap the analysis must acknowledge; 'info' = a benign "
+            "note (e.g. no transcript supplied, dividends not reported)."
+        ),
+    )
 
     def __str__(self) -> str:
         return f"[{self.source}:{self.code}] {self.message}"
@@ -552,6 +560,13 @@ class FilingDiffResult(_Model):
         default_factory=dict, description="Count per change_type before capping."
     )
     total_diffs_before_cap: int = 0
+    section_counts: dict[str, dict[str, int]] = Field(
+        default_factory=dict,
+        description=(
+            "Section name -> change_type -> count, before capping (every compared section, "
+            "all three change types, zeros included)."
+        ),
+    )
     topic_counts: dict[str, int] = Field(
         default_factory=dict,
         description="Radar topic -> number of diffs (before capping) flagging it.",
@@ -580,6 +595,11 @@ class BundleMetadata(_Model):
     prior_year_filing: FilingRef | None = None
     earnings_release_filing: FilingRef | None = None
     transcript_path: str | None = None
+    earnings_release_exhibit: str | None = Field(
+        default=None, description="Exhibit the 8-K text came from, e.g. 'EX-99.1'."
+    )
+    earnings_release_truncated: bool = False
+    transcript_truncated: bool = False
     radar_topics: list[str] = Field(default_factory=lambda: list(DEFAULT_RADAR_TOPICS))
     max_diffs: int
 
@@ -608,3 +628,7 @@ class AnalysisBundle(_Model):
 class ReportArtifacts(_Model):
     bundle_path: Path
     memo_path: Path
+    memo_preserved: bool = Field(
+        default=False,
+        description="True when an existing memo with Claude's analysis was kept (not rewritten).",
+    )
